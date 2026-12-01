@@ -115,6 +115,35 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(record['title'], 'Prodaje se dvosoban stan, 79m2')
         self.assertEqual(record['field_sources']['title'], 'page:og:title_html_stripped')
 
+    def test_browser_only_account_skips_unlocker_api(self):
+        url = 'https://www.realitica.com/?for=Prodaja&cur_page=0'
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b''
+        response.__enter__.return_value.geturl.return_value = url
+        response.__enter__.return_value.status = 202
+        response.__enter__.return_value.headers = {'x-amzn-waf-action': 'challenge'}
+        fetcher = scraper.Fetcher('key', 'none', mode='auto', browser_zone='graden_browser')
+        with patch.object(scraper, 'urlopen', return_value=response) as send, \
+                patch.object(fetcher, 'browser_get', return_value=(b'<a>x</a>', url, 'brightdata_browser_api')) as browser:
+            self.assertEqual(fetcher.get(url)[2], 'brightdata_browser_api')
+        browser.assert_called_once()
+        self.assertEqual(send.call_count, 1)  # only the direct attempt, no api.brightdata.com/request call
+        self.assertEqual(fetcher.counts['brightdata_requests'], 0)
+
+    def test_realitica_expired_ad_page_is_recognised(self):
+        from brightdata_browser import REALITICA_NOT_FOUND
+        self.assertTrue(REALITICA_NOT_FOUND.search(
+            'Napredno Oglas Nije Pronađen Ovaj oglas više nije važeći, ili je istekao, ili je izbrisan.'))
+        self.assertFalse(REALITICA_NOT_FOUND.search('Prodajem Stan-Apartman, Donja Lastva Cijena: €172.000'))
+        self.assertIn('realitica_listing_not_found', scraper.UNAVAILABLE_CODES)
+
+    def test_realitica_queue_takes_ads_seen_tonight_newest_first(self):
+        tonight, earlier = '2026-12-01T19:00:00+00:00', '2026-11-01T08:00:00+00:00'
+        items = [('realitica_100', {'last_seen_at': earlier}), ('realitica_300', {'last_seen_at': tonight}),
+                 ('realitica_900', {'last_seen_at': earlier}), ('realitica_200', {'last_seen_at': tonight})]
+        self.assertEqual([k for k, _ in scraper.newest_first(items, tonight)],
+                         ['realitica_300', 'realitica_200', 'realitica_900', 'realitica_100'])
+
     def test_waf_challenge_is_not_parsed_as_a_page(self):
         # Realitica's CloudFront WAF answers 202 with an empty body and x-amzn-waf-action: challenge.
         url = 'https://www.realitica.com/?for=Prodaja&cur_page=0'
@@ -347,6 +376,18 @@ class DailyTests(unittest.TestCase):
             body,_,_=api.get(page.url)
         self.assertIn(b'listing_body',body)
         self.assertEqual(page.wait_for_selector.call_args.args[0],'#listing_body')
+
+    def test_expired_realitica_ad_is_reported_gone_not_as_challenge(self):
+        api=BrowserAPI('key','browser',scraper.ALLOWED_HOSTS);manager=MagicMock()
+        browser=manager.__enter__.return_value.chromium.connect_over_cdp.return_value
+        page=browser.new_page.return_value;page.url='https://www.realitica.com/hr/listing/3955621'
+        page.title.return_value='Oglasi za Nekretnine';page.locator.return_value.count.return_value=0
+        page.goto.return_value.status=202
+        page.content.return_value='<div id="content_holder"><h1>Oglas Nije Pronađen</h1>Ovaj oglas više nije važeći</div>'
+        page.wait_for_selector.side_effect=TimeoutError('no listing body')
+        with patch.object(api,'auth_headers',return_value={'Authorization':'Basic masked'}), \
+             patch('playwright.sync_api.sync_playwright',return_value=manager):
+            with self.assertRaisesRegex(BrowserFailure,'^realitica_listing_not_found$'):api.get(page.url)
 
     def test_unresolved_realitica_202_is_access_failure_not_removed_ad(self):
         api=BrowserAPI('key','browser',scraper.ALLOWED_HOSTS);manager=MagicMock()

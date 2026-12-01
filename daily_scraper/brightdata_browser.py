@@ -13,6 +13,11 @@ class BrowserFailure(Exception):
     pass
 
 
+# Realitica's page for an expired or deleted ad (HR/EN/DE wording).
+REALITICA_NOT_FOUND = re.compile(
+    r'Oglas\s+Nije\s+Prona|oglas\s+vi\S+e\s+nije\s+va\S+e\S+i|Listing\s+Not\s+Found|Anzeige\s+nicht\s+gefunden', re.I)
+
+
 class BrowserAPI:
     def __init__(self, key, zone, allowed_hosts, max_body=8_000_000):
         self.key, self.zone = key, zone
@@ -122,14 +127,24 @@ class BrowserAPI:
                         selector = '#listing_body' if '/listing/' in urlsplit(url).path else 'a[href*="/listing/"]'
                         # AWS-style 202 pages may have a blank/ordinary title.
                         # Wait for source content, within the same challenge budget.
-                        if not page.locator(selector).count():
+                        # An expired/deleted ad resolves the challenge to a normal page
+                        # without #listing_body ("Oglas Nije Pronađen"): report it as
+                        # gone instead of as an unresolved challenge.
+                        slices = 0
+                        while not page.locator(selector).count():
+                            if selector == '#listing_body' and REALITICA_NOT_FOUND.search(str(page.content())):
+                                raise BrowserFailure('realitica_listing_not_found')
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or slices >= 20:
+                                raise BrowserFailure('browser_challenge_not_resolved')
+                            slices += 1
                             try:
                                 page.wait_for_selector(selector, state='attached',
-                                                       timeout=max(1, int((deadline-time.monotonic()) * 1000)))
+                                                       timeout=max(1, int(min(2, remaining) * 1000)))
+                                break
                             except Exception as exc:
-                                if type(exc).__name__ == 'TimeoutError':
-                                    raise BrowserFailure('browser_challenge_not_resolved') from None
-                                raise
+                                if type(exc).__name__ != 'TimeoutError':
+                                    raise
                     if response and response.status == 429:
                         raise BrowserFailure('browser_source_http_429')
                     # A provider challenge can reload the page; accept only an

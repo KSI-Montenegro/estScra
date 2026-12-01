@@ -180,7 +180,8 @@ class RevealClient:
                 raise ContactFailure('estitor_quota_or_rate_limit', time.time() + wait) from None
             if exc.code == 404:
                 raise ContactFailure('reveal_unavailable') from None
-            if exc.code != 403 or not self.key:
+            # no Web Unlocker zone (browser-only Bright Data account): no proxied fallback, retry another night
+            if exc.code != 403 or not self.key or (self.zone or '').lower() in ('', 'none'):
                 raise ContactFailure('reveal_http_' + str(exc.code)) from None
             # JSON 403s are application/auth responses, not evidence of a network block.
             if not re.search(r'<html|cloudflare|cloudfront|access denied|request blocked', body, re.I):
@@ -242,6 +243,10 @@ def load_inputs(state_path, exports, backfill):
             old = state['records'].get(key)
             if old is None or (row.get('source_page_captured_at') or '') >= (old.get('source_page_captured_at') or ''):
                 state['records'][key] = apply_result(row, state['results'].get(key, {}))
+    # Owner-confirmed sold/rented (GRADEN CRM): no contact checks, never exported or published.
+    import owner_removed
+    for key in owner_removed.keys():
+        state['records'].pop(key, None)
     return state
 
 
@@ -486,11 +491,14 @@ def patch_remote_daily(state, store):
     if not url.startswith(store.public + '/graden-imports/property-photos/daily/'):
         raise ValueError('Daily listings outside owned delivery prefix')
     rows = store.get_json(url[len(store.public) + 1:])
+    import owner_removed
+    removed = owner_removed.keys()
+    rows_kept = [r for r in rows if r.get('property_key') not in removed]
     from watermark_policy import attach_photos
     catalog,_=store.snapshot()
     from phone_matches import annotate, legacy_records
     updated = annotate([attach_photos(apply_result(r,state['results'].get(r['property_key'],{})),
-                                     catalog.get('properties',{}).get(r['property_key'],{})) for r in rows],
+                                     catalog.get('properties',{}).get(r['property_key'],{})) for r in rows_kept],
                        list(state['records'].values())+legacy_records())
     if updated == rows:
         return None
@@ -535,9 +543,10 @@ def main(argv=None):
         if args.collect:
             from daily_scraper import Fetcher
             key = args.api_key_file.read_text().strip() if args.api_key_file else os.getenv('BRIGHTDATA_API_KEY', '')
+            browser_zone = os.getenv('BRIGHTDATA_BROWSER_ZONE', 'estitorscraper2')
             fetcher = Fetcher(key, os.getenv('BRIGHTDATA_ZONE', 'esstitor_site_phone_scraper'),
                               'auto' if key else 'direct', args.max_api_requests,
-                              browser_zone=os.getenv('BRIGHTDATA_BROWSER_ZONE', 'estitorscraper2'))
+                              browser_zone=None if browser_zone.lower() in ('none', '') else browser_zone)
             reveal = RevealClient(key, os.getenv('BRIGHTDATA_ZONE', 'esstitor_site_phone_scraper'), args.max_api_requests)
             cookie = os.getenv('PATULJAK_COOKIE', '')
             pending_patuljak = any(row.get('source') == 'patuljak' and not row.get('contact_phones') and

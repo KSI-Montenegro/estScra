@@ -10,3 +10,7 @@
 !/.env.example
 /.venv/
 /dist/
+
+# Local run logs (include CRM-derived ad lists) and Python caches anywhere
+/logs/
+__pycache__/

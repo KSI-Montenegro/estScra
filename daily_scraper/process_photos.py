@@ -69,7 +69,9 @@ class Downloader:
         self.opener = build_opener(SafeRedirect(self.hosts))
         self.next_request, self.paused = {}, set()
         self.key, self.zone, self.max_api, self.api_requests = key, zone, max_api, 0
-        self.browser = BrowserAPI(key, os.getenv('BRIGHTDATA_BROWSER_ZONE', 'estitorscraper2'), self.hosts, 20_000_000) if key else None
+        browser_zone = os.getenv('BRIGHTDATA_BROWSER_ZONE', 'estitorscraper2')
+        self.browser = (BrowserAPI(key, browser_zone, self.hosts, 20_000_000)
+                        if key and browser_zone.lower() not in ('none', '') else None)
         self.browser_hosts = set()
 
     def browser_image(self, url):
@@ -123,6 +125,11 @@ class Downloader:
                 raise PhotoFailure('image_api_request_limit') from None
             if exc.code != 403 or not self.key or host not in HOSTS:
                 raise PhotoFailure('image_http_' + str(exc.code)) from None
+            if (self.zone or '').lower() in ('', 'none'):
+                # browser-only Bright Data account (no Web Unlocker zone)
+                data = self.browser_image(url)
+                atomic_write(path, data)
+                return data
             # Raw API mode is required for original image bytes, not JSON HTML.
             payload = json.dumps({'zone': self.zone, 'url': transport_url(url), 'format': 'raw', 'method': 'GET'}).encode()
             self.api_requests += 1
@@ -603,8 +610,12 @@ def report(worker, output):
 def enrich_exports(exports, files, state, output, catalog_url=''):
     from daily_scraper import CSV_FIELDS, csv_text
     records = {}
+    import owner_removed
+    removed = owner_removed.keys()
     for path in files or sorted(Path(exports).glob('*/listings.json')):
         for record in json.loads(Path(path).read_text()):
+            if record['property_key'] in removed:
+                continue
             prop = state['properties'].get(record['property_key'], {})
             images = sorted(prop.get('images', {}).values(), key=lambda r: int(r['image_number']))
             ready = [r['active_url'] for r in images if r.get('ready_for_listing') and r.get('active_url')]

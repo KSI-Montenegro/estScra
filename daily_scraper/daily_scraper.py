@@ -41,7 +41,8 @@ UNAVAILABLE_CODES = {'source_http_404', 'source_http_410', 'canonical_not_a_list
                      'oglasi_listing_unavailable', 'oglasi_non_home_category', 'oglasi_outside_montenegro',
                      'proxied_source_http_404', 'proxied_source_http_410',
                      'browser_source_http_404', 'browser_source_http_410',
-                     'canonical_listing_mismatch', 'redirect_not_a_listing', 'redirect_listing_mismatch'}
+                     'canonical_listing_mismatch', 'redirect_not_a_listing', 'redirect_listing_mismatch',
+                     'realitica_listing_not_found'}
 
 
 def fatal_issue(issue):
@@ -140,6 +141,11 @@ class Fetcher:
             raise FetchFailure('direct_page_not_parseable')
         if not self.key:
             raise FetchFailure('brightdata_key_missing')
+        if (self.zone or '').lower() in ('', 'none'):
+            # browser-only Bright Data account (no Web Unlocker zone): go straight to the remote browser
+            if self.browser:
+                return self.browser_get(url)
+            raise FetchFailure('brightdata_no_zones_configured')
         if self.api_blocked:
             raise FetchFailure('brightdata_paused')
         if self.counts['brightdata_requests'] + self.counts['brightdata_browser_requests'] >= self.max_api:
@@ -431,6 +437,17 @@ def balanced_oglasi_pending(items):
     return [item for pair in zip_longest(apartments,houses) for item in pair if item is not None]
 
 
+def newest_first(items, started):
+    """Realitica: each page costs a paid ~15 s browser session and the backlog holds
+    thousands of older IDs (many since expired). Ads still on tonight's search pages
+    go first, newest ID first; then the rest, newest first."""
+    def key(item):
+        k, v = item
+        ident = k.split('_', 1)[1]
+        return (v.get('last_seen_at') == started, int(ident) if ident.isdigit() else -1)
+    return sorted(items, key=key, reverse=True)
+
+
 def run(args):
     key = os.getenv('BRIGHTDATA_API_KEY', '').strip()
     if args.api_key_file:
@@ -452,6 +469,13 @@ def run(args):
         if k not in state['listings']:
             state['listings'][k] = {'url': url, 'first_seen_at': started, 'status': 'pending', 'attempts': 0}
         state['listings'][k]['last_seen_at'] = started
+    # Owner said sold/rented/closed (GRADEN CRM): never scrape or export again.
+    import owner_removed
+    for k, ad in owner_removed.load().items():
+        item = state['listings'].setdefault(k, {'url': ad['url'], 'first_seen_at': started, 'attempts': 0})
+        if item.get('status') == 'captured_unexported':
+            item.pop('pending_record', None)
+        item['status'] = owner_removed.STATUS
     write_json(args.state, state)
     # Resume a partially exported run, so a crash after a successful scrape cannot
     # silently remove the listing from all future daily feeds.
@@ -468,6 +492,8 @@ def run(args):
     queues = {s: [(k, v) for k, v in pending if k.startswith(s + '_')] for s in args.sources}
     if 'oglasi' in queues:
         queues['oglasi']=balanced_oglasi_pending(queues['oglasi'])
+    if 'realitica' in queues:
+        queues['realitica'] = newest_first(queues['realitica'], started)
     ordered = []
     while any(queues.values()):
         for source in args.sources:

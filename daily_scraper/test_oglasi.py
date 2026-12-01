@@ -145,6 +145,35 @@ class PhoneMatchTests(unittest.TestCase):
         self.assertEqual(row['phone_match_count'],2);self.assertIsNone(row['phone_e164'])
         self.assertEqual(len(row['phone_matches']),2)
 
+    def test_owner_confirmed_list_reads_only_the_confirmed_section(self):
+        import owner_removed
+        text = ('Rule: prune ONLY the ads below.\n'
+                'CONFIRMED NOT AVAILABLE (2): url | what | date confirmed\n'
+                'https://patuljak.me/oglas/izdajem-stan--84891 | rented | 11-09\n'
+                'https://www.realitica.com/hr/listing/3948748 | closed_by_owner | 11-30\n\n'
+                'KEEP: UNCHECKED (1). Other ads from the same owners:\n'
+                'https://patuljak.me/oglas/izajem-stan--82842\n'
+                'Also KEEP: https://estitor.com/me/nekretnine/namjena-izdavanje/tip-stan/grad-bar/id-631512. Rented for now.\n')
+        ads = owner_removed.parse_crm_list(text)
+        self.assertEqual(sorted(ads), ['patuljak_84891', 'realitica_3948748'])
+        self.assertEqual(ads['patuljak_84891']['what'], 'rented')
+
+    def test_owner_confirmed_ads_leave_the_photo_catalog(self):
+        from photo_catalog import merge_catalog
+        current = {'properties': {'patuljak_1': {'listing_url': 'u1', 'images': []},
+                                  'patuljak_2': {'listing_url': 'u2', 'images': []}}}
+        merged = merge_catalog(current, {'patuljak_1': {'listing_url': 'u1', 'images': []}}, frozenset({'patuljak_1'}))
+        self.assertEqual(sorted(merged['properties']), ['patuljak_2'])
+
+    def test_agency_phone_lists_a_sample_but_keeps_every_key(self):
+        agency=[self.row('estitor_%d'%i,'+38267123456') for i in range(60)]
+        row=matching.annotate([agency[0]],agency)[0]
+        self.assertEqual(row['phone_match_count'],59)
+        self.assertEqual(len(row['matched_property_keys']),59)
+        match=row['phone_matches'][0]
+        self.assertEqual((match['listing_count'],len(match['listings']),match['listings_truncated']),
+                         (59,matching.MAX_LISTED_MATCHES,True))
+
     def test_loader_supports_contact_state_and_exported_csv(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'state.json';row=self.row('estitor_1','+38267123456')

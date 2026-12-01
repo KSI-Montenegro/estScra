@@ -112,6 +112,10 @@ def prepare(state_path, exports, listings=(), legacy_manifest='property_images/a
             if prior is None or epoch(record.get('source_page_captured_at')) >= epoch(prior.get('source_page_captured_at')):
                 records[record['property_key']] = record
     enqueue(state, list(records.values()))
+    # Owner-confirmed sold/rented (GRADEN CRM): no photo work, not in the daily photo feed.
+    import owner_removed
+    for key in owner_removed.keys():
+        state['properties'].pop(key, None)
     save(state_path, state)
     return state
 

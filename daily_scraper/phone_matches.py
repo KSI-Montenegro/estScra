@@ -10,6 +10,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 LEGACY = (HERE.parent if (HERE.parent/'collect_images.py').exists() else HERE) / 'listing_details/listings.json'
 QUALIFIED = LEGACY.parent.parent / 'qualified_listings_with_phones.csv'
+MAX_LISTED_MATCHES = 25
 
 
 def load_records(path):
@@ -81,7 +82,13 @@ def annotate(candidates, known):
         for phone in phones(row):
             other = [v for k,v in sorted(index[phone].items()) if k != key]
             if other:
-                matches.append({'phone_e164': phone, 'listings': other})
+                # An agency number can be on hundreds of ads; copying every reference into every one of
+                # those ads grew exports quadratically (~100 MB). Keep a sample here; every matched key
+                # is still listed in matched_property_keys.
+                match = {'phone_e164': phone, 'listing_count': len(other), 'listings': other[:MAX_LISTED_MATCHES]}
+                if len(other) > MAX_LISTED_MATCHES:
+                    match['listings_truncated'] = True
+                matches.append(match)
                 refs.update({v['property_key']:v for v in other})
         row.update(phone_match_status='existing_contact' if matches else 'new_contact' if phones(row) else 'no_phone',
                    phone_match_count=len(refs), matched_property_keys=sorted(refs), phone_matches=matches)

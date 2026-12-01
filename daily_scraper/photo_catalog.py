@@ -129,9 +129,13 @@ def repair_proof_matches(row):
     return True
 
 
-def merge_catalog(current, updates):
+def merge_catalog(current, updates, removed=frozenset()):
     result = copy.deepcopy(current)
     props = result.setdefault('properties', {})
+    # Owner-confirmed sold/rented ads (GRADEN CRM) leave the catalog for good.
+    for key in removed:
+        props.pop(key, None)
+    updates = {k: v for k, v in updates.items() if k not in removed}
     for key, delta in updates.items():
         old = props.get(key, {})
         images = {int(r['image_number']): copy.deepcopy(r) for r in old.get('images', [])}
@@ -215,7 +219,8 @@ def merge_catalog(current, updates):
 
 
 class R2Store:
-    def __init__(self, client, bucket, public_base, budget=8_000_000_000):
+    # Cloudflare R2 includes 10 GB; above that is billed (~$0.015/GB-month). Raised from 8 GB on 2026-12-01.
+    def __init__(self, client, bucket, public_base, budget=10_000_000_000):
         self.client, self.bucket = client, bucket
         self.public = public_base.rstrip('/')
         if urlsplit(self.public).scheme != 'https' or urlsplit(self.public).username:
@@ -230,7 +235,7 @@ class R2Store:
                 return None
             raise
 
-    def get_json(self, key, limit=100_000_000):
+    def get_json(self, key, limit=400_000_000):
         response = self.client.get_object(Bucket=self.bucket, Key=key)
         stream = response['Body']
         try:
@@ -314,7 +319,8 @@ class R2Store:
                     self.verify_image(row)
         for attempt in range(3):
             current, etag = self.snapshot()
-            catalog = merge_catalog(current, updates)
+            import owner_removed
+            catalog = merge_catalog(current, updates, owner_removed.keys())
             data = encode(catalog)
             prefix = PREFIX + '/' + sha(data)[:24]
             rows = [{**r, 'property_key': k, 'listing_url': p['listing_url']}
