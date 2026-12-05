@@ -38,7 +38,8 @@ FATAL_CODES = {'brightdata_key_missing', 'brightdata_http_401', 'brightdata_http
                'configured_zone_is_not_browser_api', 'browser_zone_password_missing',
                'browser_customer_id_missing', 'install_playwright_for_browser_api'}
 UNAVAILABLE_CODES = {'source_http_404', 'source_http_410', 'canonical_not_a_listing',
-                     'oglasi_listing_unavailable', 'oglasi_non_home_category', 'oglasi_outside_montenegro',
+                     'oglasi_listing_unavailable', 'oglasi_listing_removed',
+                     'oglasi_non_home_category', 'oglasi_outside_montenegro',
                      'proxied_source_http_404', 'proxied_source_http_410',
                      'browser_source_http_404', 'browser_source_http_410',
                      'canonical_listing_mismatch', 'redirect_not_a_listing', 'redirect_listing_mismatch',
@@ -275,15 +276,16 @@ def parse_listing(body, url, source, ident, captured_at):
             raise FetchFailure('canonical_not_a_listing') from None
         if identity != (source, ident):
             raise FetchFailure('canonical_listing_mismatch')
-    selectors = {'estitor': '//h1', 'patuljak': '//h1', 'realitica': '//*[@id="listing_body"]', 'oglasi': '//h1'}
-    if not root.xpath(selectors[source]):
-        raise FetchFailure('listing_body_missing_or_challenge')
     if source == 'oglasi':
+        # Before the <h1> check: a removed Oglasi ad has no <h1>, and its page data says so.
         from oglasi_properties import current_ad, OglasiFailure
         try:
             current_ad(root, ident)
         except OglasiFailure as exc:
             raise FetchFailure(str(exc)) from None
+    selectors = {'estitor': '//h1', 'patuljak': '//h1', 'realitica': '//*[@id="listing_body"]', 'oglasi': '//h1'}
+    if not root.xpath(selectors[source]):
+        raise FetchFailure('listing_body_missing_or_challenge')
     images, _, method, _ = galleries.extract(body, url, source, ident)
     thumbnail_only = False
     if source == 'realitica' and not images:
@@ -469,6 +471,9 @@ def run(args):
         if k not in state['listings']:
             state['listings'][k] = {'url': url, 'first_seen_at': started, 'status': 'pending', 'attempts': 0}
         state['listings'][k]['last_seen_at'] = started
+        item = state['listings'][k]
+        if item.get('status') == 'unavailable' and item.get('last_error_code') == 'oglasi_listing_removed':
+            item['status'] = 'pending'  # listed in tonight's search results, so it is live after all
     # Owner said sold/rented/closed (GRADEN CRM): never scrape or export again.
     import owner_removed
     for k, ad in owner_removed.load().items():
@@ -523,7 +528,10 @@ def run(args):
             try:
                 record = parse_listing(body, item['url'], source, ident, now())
             except FetchFailure as exc:
-                if transport != 'direct_https' or fetcher.mode == 'direct' or str(exc).startswith('canonical_'):
+                # The portal's own page said the ad is gone: fetching it again through Bright Data can't change
+                # that, and it switched the whole host to the paid browser for the rest of the run.
+                if (transport != 'direct_https' or fetcher.mode == 'direct' or str(exc).startswith('canonical_')
+                        or str(exc) in UNAVAILABLE_CODES):
                     raise
                 body, _, transport = fetcher.get(item['url'], force_api=True)
                 record = parse_listing(body, item['url'], source, ident, now())

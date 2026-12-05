@@ -20,7 +20,12 @@ def next_state(root):
 
 
 def current_ad(root, ident):
-    ad = next_state(root).get('ads', {}).get('detail', {}).get('currentAd')
+    detail = next_state(root).get('ads', {}).get('detail', {})
+    ad = detail.get('currentAd')
+    if ad is None and 'currentAd' in detail and not (root.findtext('.//title') or '').strip():
+        # A removed ad still answers 200 with the normal ad page, but with currentAd: null and an empty
+        # <title> (live ads always carry both). Checked 2026-12-05 on ads stuck for 21 nights.
+        raise OglasiFailure('oglasi_listing_removed')
     if not isinstance(ad, dict) or str(ad.get('code', '')).upper() != 'OG' + ident + 'ME':
         raise OglasiFailure('oglasi_detail_identity_mismatch')
     if (ad.get('category') or {}).get('seo') not in ('stanovi', 'kuce'):

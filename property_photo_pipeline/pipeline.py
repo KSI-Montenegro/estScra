@@ -99,7 +99,14 @@ def atomic_write(path, data):
 
 
 def write_json(path, data):
-    atomic_write(path, (json.dumps(data, indent=2, ensure_ascii=False) + '\n').encode())
+    # Streamed to disk piece by piece: json.dumps of the ~85 MB daily photo feed built the whole text (and
+    # millions of fragments) in memory first and hit MemoryError when the PC was short on memory.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    with tmp.open('w', encoding='utf-8', newline='\n') as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write('\n')
+    os.replace(tmp, path)
 
 
 def prepare(args):

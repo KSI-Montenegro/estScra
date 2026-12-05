@@ -65,6 +65,22 @@ class OglasiTests(unittest.TestCase):
             with self.subTest(change=change),self.assertRaises(scraper.FetchFailure):
                 scraper.parse_listing(body(item),URL,'oglasi','12345','now')
 
+    def test_removed_ad_page_is_reported_gone_not_as_identity_mismatch(self):
+        # Oglasi answers 200 for a removed ad: same page, currentAd null, empty <title>, no <h1>.
+        state={'ads':{'detail':{'currentAd':None,'similarAds':[]}}}
+        page=('<html><head><title></title></head><body><script id="__NEXT_DATA__" type="application/json">'
+              +json.dumps({'props':{'initialState':state}})+'</script></body></html>').encode()
+        with self.assertRaises(scraper.FetchFailure) as caught:
+            scraper.parse_listing(page,URL,'oglasi','12345','now')
+        self.assertEqual(str(caught.exception),'oglasi_listing_removed')
+        self.assertIn('oglasi_listing_removed',scraper.UNAVAILABLE_CODES)
+        # Same empty data on a page that still has a title is not proof the ad is gone: retried, not dropped.
+        titled=page.replace(b'<title></title>',b'<title>Stan 55m2 | Oglasi</title>').replace(b'<body>',b'<body><h1>Stan</h1>')
+        with self.assertRaises(scraper.FetchFailure) as caught:
+            scraper.parse_listing(titled,URL,'oglasi','12345','now')
+        self.assertEqual(str(caught.exception),'oglasi_detail_identity_mismatch')
+        self.assertNotIn('oglasi_detail_identity_mismatch',scraper.UNAVAILABLE_CODES)
+
     def test_unpromoted_published_ad_is_accepted(self):
         # listingStatus is the paid promotion; most live ads have none, or an expired/rejected one.
         for value in (None,'Expired','Rejected'):
