@@ -125,12 +125,12 @@ if ($hasR2) {
 
 if ($hasR2 -and $hasTess) {
     # Free space before uploading: every publish adds a new ~0.1 GB snapshot under graden-imports/ and the
-    # code refuses to write once the bucket passes 10 GB (raised from 8 GB on 2026-12-01). Keeps live + 3 newest + referenced snapshots only.
+    # code refuses to write once the bucket passes 15 GB (8 GB until 2026-12-01, 10 GB until 2026-12-03).
+    # Deletes only old feed snapshot folders; keeps live + 3 newest + referenced snapshots. Never touches ad photos.
+    # Re-enabled 2026-12-03 with the owner's OK (was paused 2026-11-30).
     # Ads the owner confirmed sold/rented (GRADEN CRM list, see daily_scraper\owner_removed.py) are dropped from
     # every feed automatically; their photos are deleted only by hand: daily_scraper\delete_owner_removed.py --apply
-    # PAUSED 2026-11-30 at the owner's request: nothing in R2 is deleted until it's confirmed which data may go
-    # (listing data only when the CRM shows the owner confirmed sold/rented). Dry run only, for the log.
-    Stage 'prune-snapshots' "prune_snapshots.py"
+    Stage 'prune-snapshots' "prune_snapshots.py --apply"
     Stage 'photos' "daily_scraper\process_photos.py --execute --upload --max-properties 300 --max-images 1500 --max-clean-images 300 --max-runtime-seconds 2700 --max-image-api-requests 100"
     Stage 'publish' "daily_scraper\contact_enrichment.py --publish"
 } else {

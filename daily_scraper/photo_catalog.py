@@ -220,7 +220,7 @@ def merge_catalog(current, updates, removed=frozenset()):
 
 class R2Store:
     # Cloudflare R2 includes 10 GB; above that is billed (~$0.015/GB-month). Raised from 8 GB on 2026-12-01.
-    def __init__(self, client, bucket, public_base, budget=10_000_000_000):
+    def __init__(self, client, bucket, public_base, budget=15_000_000_000):
         self.client, self.bucket = client, bucket
         self.public = public_base.rstrip('/')
         if urlsplit(self.public).scheme != 'https' or urlsplit(self.public).username:
