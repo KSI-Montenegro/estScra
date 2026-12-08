@@ -345,6 +345,28 @@ class PhotoTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing from photo queue'):
             ordered_pending(state, ['estitor_999'])
 
+    def test_new_contact_leads_go_first_even_behind_fresher_captures(self):
+        three = [self.urls[0]] * 3
+        (self.root / 'contact-state.json').write_text(json.dumps({'schema_version': 1, 'records': {
+            'oglasi_1': {**self.record, 'property_key': 'oglasi_1', 'image_urls': three, 'phone_match_status': 'new_contact',
+                         'source_page_captured_at': '2026-11-15T10:00:00Z'},
+            'oglasi_2': {**self.record, 'property_key': 'oglasi_2', 'image_urls': three[:2], 'phone_match_status': 'new_contact',
+                         'source_page_captured_at': '2026-12-01T10:00:00Z'},
+            'realitica_3': {**self.record, 'property_key': 'realitica_3', 'image_urls': three,
+                            'phone_match_status': 'existing_contact', 'source_page_captured_at': '2026-12-08T10:00:00Z'}}}))
+        path = self.root / 'photo-state.json'
+        state = prepare(path, self.root / 'missing', legacy_manifest='', backfill=self.root / 'missing')
+        # A gallery that can reach 3 ready photos first, then a short lead, then everything else by recency.
+        self.assertEqual([p['property_key'] for p in ordered_pending(state)], ['oglasi_1', 'oglasi_2', 'realitica_3'])
+        self.assertNotIn('phone_e164', json.dumps(state))
+        # A lead whose phone becomes a known contact loses the flag on the next prepare.
+        records = json.loads((self.root / 'contact-state.json').read_text())
+        records['records']['oglasi_1']['phone_match_status'] = 'existing_contact'
+        (self.root / 'contact-state.json').write_text(json.dumps(records))
+        state = prepare(path, self.root / 'missing', legacy_manifest='', backfill=self.root / 'missing')
+        self.assertNotIn('new_contact_lead', state['properties']['oglasi_1'])
+        self.assertEqual(ordered_pending(state)[0]['property_key'], 'oglasi_2')
+
     def test_older_export_does_not_override_fresher_durable_source_inputs(self):
         fresh = {**self.record, 'image_urls': [self.urls[1]],
                  'source_page_captured_at': '2026-11-12T10:00:00Z'}

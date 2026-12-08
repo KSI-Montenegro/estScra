@@ -65,6 +65,21 @@ class PortalTests(unittest.TestCase):
             self.assertIsNone(mask)
             self.assertFalse(meta['eligible'])
 
+    def test_oglasi_stamp_scales_with_the_photo(self):
+        self.assertAlmostEqual(portal.oglasi_scale(1200, 1600), 1.325)
+        self.assertAlmostEqual(portal.oglasi_scale(2667, 1200), 1.325)
+        self.assertAlmostEqual(portal.oglasi_scale(900, 1600), 1.325 * .75)
+        for width, height in ((900, 1600), (1280, 852), (1600, 720)):
+            with self.subTest(size=(width, height)):
+                rgb = stamp(scene(width, height), 'oglasi')
+                mask, meta = portal.build_mask(rgb, 'oglasi')
+                self.assertTrue(meta['eligible'], meta)
+                self.assertAlmostEqual(meta['stamps'][0]['scale'], portal.oglasi_scale(width, height), delta=.03)
+                self.assertFalse(np.any(mask[-110:-25, 40:330]))
+                self.assertLess(meta['mask_fraction'], .10)
+        # The same small photo without a stamp is still held.
+        self.assertFalse(portal.build_mask(scene(900, 1600), 'oglasi')[1]['eligible'])
+
     def test_small_unvalidated_geometry_held(self):
         mask, meta = portal.build_mask(scene(400, 500), 'oglasi')
         self.assertIsNone(mask)

@@ -93,7 +93,9 @@ def repair_proof_matches(row):
         return row.get('repair_qc') == 'mascot_and_ocr_only_pass_text_shape_unvalidated'
     if reviewed_repair_matches(row):
         return True
-    if row.get('repair_policy_id') != 'portal-centers-v2-byte-optimized':
+    # v4 sizes the Oglasi stamp from the photo and masks its shadow; every proof requirement below is unchanged.
+    # v3 (never published) left a visible ghost of the word and is not accepted.
+    if row.get('repair_policy_id') not in ('portal-centers-v2-byte-optimized', 'portal-centers-v4-shadow-margin'):
         return False
     proof=row.get('repair_qc')
     if not isinstance(proof,dict) or '/properties/oglasi/' not in row.get('cleaned_url',''):

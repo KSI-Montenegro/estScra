@@ -36,8 +36,11 @@ from brightdata_browser import BrowserAPI, BrowserFailure
 from url_utils import transport_url
 from watermark_policy import POLICY,analysis_record,checked,decorate,listing_summary,agency_hits,INCIDENT_PROPERTIES
 
+from portal_watermarks import VERSION as PORTAL_VERSION
+
 VERSION = POLICY
-OGLASI_VERSION = POLICY+'-oglasi'
+# Changing the Oglasi stamp detector changes this, which re-opens Oglasi galleries once (requeue_oglasi).
+OGLASI_VERSION = POLICY+'-oglasi-'+PORTAL_VERSION
 HOSTS = {'content.estitor.com', 'patuljak.me', 'www.patuljak.me', 'www.realitica.com', 'realitica.com', 'slike.oglasi.me'}
 cv2.setNumThreads(1)
 
@@ -193,12 +196,37 @@ def requeue_uncertain_text(state):
         prop.update(phase='pending', individual_text_policy=VERSION)
 
 
+# v3 masks missed the Oglasi stamp's shadow and left a readable ghost; its repairs were never published.
+REJECTED_PORTAL_REPAIRS = ('portal-centers-v3-size-scaled',)
+REPAIR_FIELDS = ('cleaned_url', 'repair_input_sha256', 'repair_output_sha256', 'repair_output_bytes', 'repair_qc',
+                 'repair_policy_id', 'outside_mask_unchanged_before_encoding', 'delivered_watermark_analysis',
+                 'publication_hold')
+
+
+def stale_portal_hold(row):
+    """Held because an older Oglasi detector could not place the stamp (or used a rejected mask): look again."""
+    meta=(((row.get('watermark_analysis') or {}).get('analysis') or {}).get('portal_mask_metadata') or {})
+    return (bool(meta) and meta.get('version')!=PORTAL_VERSION
+            and (not meta.get('eligible') or meta.get('version') in REJECTED_PORTAL_REPAIRS))
+
+
 def requeue_oglasi(state):
     for key,prop in state['properties'].items():
         if not key.startswith('oglasi_') or prop.get('photo_pipeline_version') == OGLASI_VERSION:
             continue
         for row in prop.get('images',{}).values():
-            if not is_cleaned(row):
+            if row.get('repair_policy_id') in REJECTED_PORTAL_REPAIRS:
+                for field in REPAIR_FIELDS:
+                    row.pop(field,None)
+                row.update(selected_version='source',active_url=row.get('source_copy_url'))
+            if is_cleaned(row):
+                continue
+            stale=stale_portal_hold(row)
+            if stale:
+                row.pop('watermark_analysis',None)  # otherwise the cached verdict is reused unchanged
+            # Photos already checked under the current policy (clean, or a located stamp whose repair failed its
+            # checks) keep their result; re-running them would only repeat the same verdict.
+            if stale or not checked(row):
                 row.update(upload_confirmed=False,ready_for_listing=False,pipeline_status='retry')
         prop.update(phase='pending',sample={},photo_pipeline_version=OGLASI_VERSION)
 

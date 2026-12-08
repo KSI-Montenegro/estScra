@@ -41,15 +41,27 @@ def epoch(value):
         return 0
 
 
+def lead_tier(prop):
+    """GRADEN releases a new-contact lead once it has 3 ready photos, so those galleries go first."""
+    if not prop.get('new_contact_lead'):
+        return 2
+    return 0 if len(prop.get('input_images', [])) >= 3 else 1
+
+
 def ordered_pending(state, priority=()):
-    """Explicit recovery targets, then freshest daily captures before historical work."""
+    """Explicit recovery targets, then new-contact leads, then freshest daily captures before historical work.
+
+    Leads come first because nightly photo time covers only a few dozen galleries while thousands are queued:
+    ordering by capture time alone let each night's newest (often slow, browser-fetched) captures take the whole
+    budget, and leads waited for weeks (Nov-Dec 2026)."""
     missing = set(priority) - state['properties'].keys()
     if missing:
         raise ValueError('Priority properties missing from photo queue: ' + ', '.join(sorted(missing)))
     positions = {key: n for n, key in enumerate(priority)}
     rank = {'daily': 0, 'backfill': 1, 'legacy': 2}
     return sorted((p for p in state['properties'].values() if p['phase'] == 'pending'),
-                  key=lambda p: (positions.get(p['property_key'], len(positions)), rank.get(p.get('origin'), 3),
+                  key=lambda p: (positions.get(p['property_key'], len(positions)), lead_tier(p),
+                                 rank.get(p.get('origin'), 3),
                                  -epoch(p.get('source_page_captured_at') or p.get('first_seen_at')),
                                  p['property_key']))
 
@@ -98,6 +110,7 @@ def prepare(state_path, exports, listings=(), legacy_manifest='property_images/a
         enqueue(state, json.loads(backfill.read_text()), 'backfill')
         state['backfill_seeded'] = True
     records = {}
+    leads = set()
     # Runners only retain this run's export directory. Recover recency for older
     # pending inputs from the durable cumulative records instead of FIFO order.
     contacts = state_path.with_name('contact-state.json')
@@ -106,12 +119,19 @@ def prepare(state_path, exports, listings=(), legacy_manifest='property_images/a
         if cumulative.get('schema_version') != 1 or not isinstance(cumulative.get('records'), dict):
             raise ValueError('Contact state schema mismatch while preparing photos')
         records.update(cumulative['records'])
+        leads = {k for k, r in cumulative['records'].items() if r.get('phone_match_status') == 'new_contact'}
     for path in listings or sorted(Path(exports).glob('*/listings.json')):
         for record in json.loads(Path(path).read_text()):
             prior = records.get(record['property_key'])
             if prior is None or epoch(record.get('source_page_captured_at')) >= epoch(prior.get('source_page_captured_at')):
                 records[record['property_key']] = record
     enqueue(state, list(records.values()))
+    # Phone not yet in GRADEN's contacts: the private-owner leads GRADEN waits on (only a flag, no contact data).
+    for key, prop in state['properties'].items():
+        if key in leads:
+            prop['new_contact_lead'] = True
+        else:
+            prop.pop('new_contact_lead', None)
     # Owner-confirmed sold/rented (GRADEN CRM): no photo work, not in the daily photo feed.
     import owner_removed
     for key in owner_removed.keys():

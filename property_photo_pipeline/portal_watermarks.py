@@ -17,9 +17,17 @@ from PIL import Image
 from pipeline import optimize, sha
 from remove_local import focused_brand_ocr, repair_rgb
 
-VERSION = 'portal-centers-v2-byte-optimized'
+VERSION = 'portal-centers-v4-shadow-margin'
 ASSETS = Path(__file__).resolve().parent / 'reference_assets'
 WORD_BOXES = {'autodiler': (138, 40, 420, 86), 'oglasi': (103, 35, 424, 103)}
+
+
+def oglasi_scale(width, height):
+    """Oglasi shrinks its stamp with the photo: 1.325 once the shorter side is 1200 px or more, proportionally below.
+
+    v2 used 1.325 for every photo, so most phone-sized photos (shorter side 720-1100 px) never matched and stayed
+    held. Measured Dec 2026 on held photos: 900 px -> 0.75, 720 -> 0.60, 1092 -> 0.90, 1164 -> 0.95 of 1.325."""
+    return 1.325 * min(1., min(width, height) / 1200)
 
 
 @lru_cache(maxsize=1)
@@ -49,7 +57,7 @@ def whiten(rgb):
 def geometry(brand, width, height, scale=None):
     reference = references()[brand]
     if scale is None:
-        scale = width / 960 if brand == 'autodiler' else 1.325
+        scale = width / 960 if brand == 'autodiler' else oglasi_scale(width, height)
     if brand == 'autodiler':
         x = round((width - reference.shape[1] * scale) / 2 + 20 * scale)
         y = round(height / 2 - .05 * width)
@@ -68,10 +76,11 @@ def word_template(brand, scale):
 
 def locate(gray, brand, broad=False):
     height, width = gray.shape
-    base = width / 960 if brand == 'autodiler' else 1.325
+    base = width / 960 if brand == 'autodiler' else oglasi_scale(width, height)
     # Some source photos were resized before the stamp was applied. Only a
     # bounded central region is searched; arbitrary text cannot set a mask.
-    factors = (.7, .75, .8, .825, .85, .875, .9, .95, .975, 1., 1.025, 1.05, 1.1) if brand == 'autodiler' else (1.,)
+    # Oglasi's size follows the photo; the small spread covers rounding of the stamp size.
+    factors = (.7, .75, .8, .825, .85, .875, .9, .95, .975, 1., 1.025, 1.05, 1.1) if brand == 'autodiler' else (.98, 1., 1.02)
     best = None
     for factor in factors:
         x, y, scale = geometry(brand, width, height, base * factor)
@@ -125,7 +134,9 @@ def mask_for_fit(shape, fit):
         raise ValueError('Portal stamp outside calibrated bounds')
     mask = np.zeros((height, width), np.uint8)
     mask[y:y+h, x:x+w] = local
-    pad = max(2, round(scale * 3))
+    # The Oglasi stamp has a soft grey shadow around each letter. A 3 px margin left it behind, and on flat walls the
+    # inpainted area then showed a readable "oglasi" ghost that the residual checks scored as clean (v3, Dec 2026).
+    pad = max(4, round(scale * 7)) if brand == 'oglasi' else max(2, round(scale * 3))
     mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1)))
     return mask
 

@@ -133,6 +133,48 @@ class OglasiTests(unittest.TestCase):
         self.assertFalse(prop['images']['2']['ready_for_listing'])
         self.assertEqual(state['properties']['patuljak_99']['phase'],'complete')
 
+    def test_detector_upgrade_rechecks_only_photos_the_old_detector_could_not_place(self):
+        import process_photos as photos
+        from watermark_policy import POLICY
+        def row(n,eligible,version,status):
+            return {'image_number':n,'source_sha256':'s'+str(n),'upload_confirmed':True,'ready_for_listing':False,
+                    'pipeline_status':status,'watermark_analysis':{'policy':POLICY,'source_sha256':'s'+str(n),'status':'unknown',
+                    'analysis':{'portal_mask_metadata':{'eligible':eligible,'version':version}}}}
+        state={'properties':{'oglasi_1':{'phase':'needs_review','photo_pipeline_version':POLICY+'-oglasi','sample':{'x':1},
+               'images':{'1':row(1,False,'portal-centers-v2-byte-optimized','needs_cleanup'),
+                         '2':row(2,True,'portal-centers-v2-byte-optimized','needs_review'),
+                         '3':row(3,False,photos.PORTAL_VERSION,'needs_cleanup')}}}}
+        photos.requeue_oglasi(state)
+        prop=state['properties']['oglasi_1']
+        self.assertEqual((prop['phase'],prop['sample'],prop['photo_pipeline_version']),('pending',{},photos.OGLASI_VERSION))
+        self.assertNotIn('watermark_analysis',prop['images']['1'])
+        self.assertEqual(prop['images']['1']['pipeline_status'],'retry')
+        self.assertFalse(prop['images']['1']['upload_confirmed'])
+        # A located stamp whose repair failed, and a verdict from the current detector, are not redone.
+        for n in ('2','3'):
+            self.assertIn('watermark_analysis',prop['images'][n])
+            self.assertTrue(prop['images'][n]['upload_confirmed'])
+        photos.requeue_oglasi(state)  # runs once per detector version
+        self.assertEqual(prop['images']['2']['pipeline_status'],'needs_review')
+
+    def test_rejected_v3_repairs_go_back_to_the_source_and_are_redone(self):
+        import process_photos as photos
+        from photo_catalog import is_cleaned, repair_proof_matches
+        from watermark_policy import POLICY
+        v3='portal-centers-v3-size-scaled'
+        row={'image_number':1,'source_sha256':'s','source_copy_url':'https://x/source.webp','upload_confirmed':True,
+             'ready_for_listing':True,'selected_version':'cleaned','cleaned_url':'https://x/clean.webp','active_url':'https://x/clean.webp',
+             'repair_policy_id':v3,'repair_qc':{'policy':v3},'repair_output_sha256':'o','publication_hold':False,
+             'watermark_analysis':{'policy':POLICY,'source_sha256':'s','analysis':{'portal_mask_metadata':{'eligible':True,'version':v3}}}}
+        self.assertFalse(repair_proof_matches(row))
+        state={'properties':{'oglasi_1':{'phase':'complete','photo_pipeline_version':'old','images':{'1':row}}}}
+        photos.requeue_oglasi(state)
+        row=state['properties']['oglasi_1']['images']['1']
+        self.assertFalse(is_cleaned(row))
+        self.assertEqual((row['active_url'],row['pipeline_status'],row['ready_for_listing']),('https://x/source.webp','retry',False))
+        for field in ('cleaned_url','repair_qc','repair_policy_id','watermark_analysis'):
+            self.assertNotIn(field,row)
+
 
 class PhoneMatchTests(unittest.TestCase):
     def row(self,key,phone):
