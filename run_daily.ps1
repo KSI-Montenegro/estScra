@@ -106,7 +106,8 @@ foreach ($src in @('patuljak', 'estitor', 'oglasi', 'realitica')) {
         continue
     }
     # Realitica sits behind an AWS WAF challenge, so every page goes through the Bright Data browser (~15 s/page)
-    $secs = if ($src -eq 'realitica') { 1200 } else { 400 }
+    # Estitor is paced at 1.5 s/request (it rate-limits at 0.7 s), so its 300 ads need ~10 minutes.
+    $secs = if ($src -eq 'realitica') { 1200 } elseif ($src -eq 'estitor') { 700 } else { 400 }
     Stage "discover-$src" "daily_scraper\daily_scraper.py --mode $mode --sources $src --max-pages 10 --max-listings 300 --max-api-requests 100 --max-runtime-seconds $secs"
 }
 Stage 'contacts' "daily_scraper\contact_enrichment.py --collect --max-listings 300"

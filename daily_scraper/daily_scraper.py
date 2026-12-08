@@ -62,18 +62,28 @@ class FetchFailure(Exception):
     """Only safe, fixed error codes may be exported."""
 
 
+# Estitor started answering 429 after ~50 requests at 0.7 s (Dec 2026) and one 429 paused it for the night,
+# dropping ~250 of 300 ads. 60 requests at 1.5 s went through.
+HOST_INTERVALS = {'estitor.com': 1.5, 'www.estitor.com': 1.5}
+RATE_LIMIT_WAIT = 60
+
+
 class Fetcher:
     def __init__(self, key, zone, mode='auto', max_api=100, interval=0.7, browser_zone=None):
         self.key, self.zone, self.mode = key, zone, mode
         self.max_api, self.interval = max_api, interval
         self.next_request = {}
+        self.host_interval = {}
+        self.backed_off = set()
         self.paused = set()
         self.api_blocked = False
         self.counts = Counter()
         self.browser = BrowserAPI(key, browser_zone, ALLOWED_HOSTS, MAX_BODY) if browser_zone else None
         self.browser_hosts = set()
 
-    def browser_get(self, url):
+    def browser_get(self, url, sticky=True):
+        """sticky: the host blocked a direct request, so its later pages go straight to the browser. A refetch after
+        one direct page failed to parse is not sticky: that moved all of Patuljak (~30 s/page) to the browser."""
         if not self.key:
             raise FetchFailure('brightdata_key_missing')
         if not self.browser:
@@ -89,7 +99,8 @@ class Fetcher:
             self.counts['brightdata_browser_requests'] += 1
             try:
                 result = self.browser.get(url)
-                self.browser_hosts.add(urlsplit(url).hostname)
+                if sticky:
+                    self.browser_hosts.add(urlsplit(url).hostname)
                 return result
             except BrowserFailure as exc:
                 code = str(exc)
@@ -109,7 +120,7 @@ class Fetcher:
         if host in self.paused:
             raise FetchFailure('source_rate_limited')
         time.sleep(max(0, self.next_request.get(host, 0) - time.monotonic()))
-        self.next_request[host] = time.monotonic() + self.interval
+        self.next_request[host] = time.monotonic() + self.host_interval.get(host, max(self.interval, HOST_INTERVALS.get(host, 0)))
         if self.mode == 'browser' or (self.mode != 'direct' and host in self.browser_hosts):
             return self.browser_get(url)
         if self.mode != 'always' and not force_api:
@@ -130,6 +141,19 @@ class Fetcher:
                 # not a page, so fall through to the proxy/browser path instead of parsing nothing.
                 self.counts['direct_not_a_page'] += 1
             except HTTPError as exc:
+                if exc.code == 429 and host not in self.backed_off:
+                    # First 429 this run: wait, slow this host down, and try again instead of dropping it for the night.
+                    self.backed_off.add(host)
+                    try:
+                        wait = min(300, max(RATE_LIMIT_WAIT, int(exc.headers.get('Retry-After') or 0)))
+                    except (TypeError, ValueError):
+                        wait = RATE_LIMIT_WAIT
+                    self.counts['rate_limit_backoffs'] += 1
+                    print(json.dumps({'event': 'rate_limit_backoff', 'host': host, 'wait_seconds': wait}), flush=True)
+                    self.host_interval[host] = 2 * max(self.interval, HOST_INTERVALS.get(host, 0))
+                    time.sleep(wait)
+                    self.next_request[host] = 0
+                    return self.get(url, force_api)
                 if exc.code == 429:
                     self.paused.add(host)
                     raise FetchFailure('source_http_429') from None
@@ -145,7 +169,7 @@ class Fetcher:
         if (self.zone or '').lower() in ('', 'none'):
             # browser-only Bright Data account (no Web Unlocker zone): go straight to the remote browser
             if self.browser:
-                return self.browser_get(url)
+                return self.browser_get(url, sticky=not force_api)
             raise FetchFailure('brightdata_no_zones_configured')
         if self.api_blocked:
             raise FetchFailure('brightdata_paused')

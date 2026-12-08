@@ -130,6 +130,35 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(send.call_count, 1)  # only the direct attempt, no api.brightdata.com/request call
         self.assertEqual(fetcher.counts['brightdata_requests'], 0)
 
+    def test_first_429_waits_and_retries_slower_second_pauses_the_host(self):
+        from urllib.error import HTTPError
+        url = 'https://www.estitor.com/me/nekretnine/id-1'
+        ok = MagicMock()
+        ok.__enter__.return_value.read.return_value = b'<html>ok</html>'
+        ok.__enter__.return_value.geturl.return_value = url
+        ok.__enter__.return_value.status = 200
+        ok.__enter__.return_value.headers = {}
+        limited = lambda: HTTPError(url, 429, 'Too Many Requests', {'Retry-After': '5'}, None)
+        fetcher = scraper.Fetcher('', 'zone', mode='direct')
+        with patch.object(scraper, 'urlopen', side_effect=[limited(), ok, limited()]), \
+                patch.object(scraper.time, 'sleep') as sleep:
+            self.assertEqual(fetcher.get(url)[2], 'direct_https')
+            self.assertIn(unittest.mock.call(scraper.RATE_LIMIT_WAIT), sleep.call_args_list)
+            self.assertEqual(fetcher.host_interval['www.estitor.com'], 3.0)
+            with self.assertRaisesRegex(scraper.FetchFailure, 'source_http_429'):
+                fetcher.get(url)
+        with self.assertRaisesRegex(scraper.FetchFailure, 'source_rate_limited'):
+            fetcher.get(url)
+
+    def test_browser_refetch_after_a_parse_failure_does_not_move_the_host_to_the_browser(self):
+        url = 'https://patuljak.me/oglas/1'
+        fetcher = scraper.Fetcher('key', 'none', mode='auto', browser_zone='graden_browser')
+        with patch.object(fetcher.browser, 'get', return_value=(b'<html/>', url, 'brightdata_browser_api')):
+            fetcher.get(url, force_api=True)
+            self.assertNotIn('patuljak.me', fetcher.browser_hosts)
+            fetcher.browser_get(url)  # a real block (direct page refused) still makes it sticky
+            self.assertIn('patuljak.me', fetcher.browser_hosts)
+
     def test_realitica_expired_ad_page_is_recognised(self):
         from brightdata_browser import REALITICA_NOT_FOUND
         self.assertTrue(REALITICA_NOT_FOUND.search(
