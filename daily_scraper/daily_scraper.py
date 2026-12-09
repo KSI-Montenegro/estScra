@@ -78,8 +78,13 @@ class Fetcher:
         self.paused = set()
         self.api_blocked = False
         self.counts = Counter()
-        self.browser = BrowserAPI(key, browser_zone, ALLOWED_HOSTS, MAX_BODY) if browser_zone else None
+        self.browser = (BrowserAPI(key, browser_zone, ALLOWED_HOSTS, MAX_BODY, keep_session=True)
+                        if browser_zone else None)
         self.browser_hosts = set()
+
+    def close(self):
+        if self.browser:
+            self.browser.close()
 
     def browser_get(self, url, sticky=True):
         """sticky: the host blocked a direct request, so its later pages go straight to the browser. A refetch after
@@ -580,7 +585,8 @@ def run(args):
         write_json(args.state, state)
         if attempted % 20 == 0:
             print(json.dumps({'attempted': attempted, 'captured': len(records)}), flush=True)
-    backlog = sum(v['status'] in ('pending', 'retry') for v in state['listings'].values())
+    fetcher.close()
+    backlog =sum(v['status'] in ('pending', 'retry') for v in state['listings'].values())
     if warnings and not records and not found and not any(r['pages_scanned'] for r in reports):
         errors.append({'stage': 'run', 'code': 'no_sources_reachable'})
     if not errors and attempted and not records and any(r['code'] not in UNAVAILABLE_CODES for r in warnings):

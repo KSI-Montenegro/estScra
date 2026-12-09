@@ -559,8 +559,11 @@ def main(argv=None):
                 if os.getenv('GITHUB_ACTIONS') == 'true' and auth_status.get('status') in (
                         'authentication_deferred', 'textbee_pairing_required', 'session_expired_auto_login_disabled'):
                     print('::warning::Patuljak authentication: ' + auth_status['status'], flush=True)
-            collect(state, args.state, fetcher, reveal, args.cache, args.max_listings, args.max_reveals,
-                    args.max_runtime_seconds, cookie)
+            try:
+                collect(state, args.state, fetcher, reveal, args.cache, args.max_listings, args.max_reveals,
+                        args.max_runtime_seconds, cookie)
+            finally:
+                fetcher.close()
         save(args.state, state)
         patch_exports(state, args.exports, args.photo_output)
         args.output.mkdir(parents=True, exist_ok=True)

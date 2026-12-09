@@ -18,12 +18,141 @@ REALITICA_NOT_FOUND = re.compile(
     r'Oglas\s+Nije\s+Prona|oglas\s+vi\S+e\s+nije\s+va\S+e\S+i|Listing\s+Not\s+Found|Anzeige\s+nicht\s+gefunden', re.I)
 
 
+# A kept session is replaced after this many pages or seconds, so a long run never leans on one old session.
+SESSION_PAGES = 150
+SESSION_SECONDS = 600
+# Page answers that leave a kept session usable; any other failure closes it.
+SESSION_SAFE_FAILURES = {'realitica_listing_not_found', 'browser_source_http_404', 'browser_source_http_410'}
+
+
 class BrowserAPI:
-    def __init__(self, key, zone, allowed_hosts, max_body=8_000_000):
+    def __init__(self, key, zone, allowed_hosts, max_body=8_000_000, keep_session=False):
+        """keep_session: reuse one remote browser for page fetches. Measured on Realitica (Dec 2026): a new session
+        takes ~28 s to get past the site's check, every later page in the same session ~2-3 s. Images stay one
+        session each (their challenge handling watches a fresh page's responses)."""
         self.key, self.zone = key, zone
         self.allowed_hosts, self.max_body = allowed_hosts, max_body
         self.credentials = None
         self.unavailable = False
+        self.keep_session = keep_session
+        self.session = None
+        self.exit_hook = False
+
+    def close(self):
+        session, self.session = self.session, None
+        if session:
+            for step in (session['browser'].close, session['playwright'].stop):
+                try:
+                    step()
+                except Exception:
+                    pass
+
+    def kept_get(self, url, headers):
+        from playwright.sync_api import sync_playwright
+        phase = 'connect'
+        try:
+            if self.session and (self.session['pages'] >= SESSION_PAGES or
+                                 time.monotonic() - self.session['started'] >= SESSION_SECONDS):
+                self.close()
+            if self.session is None:
+                playwright = sync_playwright().start()
+                try:
+                    browser = playwright.chromium.connect_over_cdp(
+                        'wss://brd.superproxy.io:9222', headers=headers, timeout=20_000)
+                except Exception:
+                    playwright.stop()
+                    raise
+                self.session = {'playwright': playwright, 'browser': browser, 'page': None,
+                                'started': time.monotonic(), 'pages': 0}
+                if not self.exit_hook:
+                    import atexit
+                    atexit.register(self.close)
+                    self.exit_hook = True
+                phase = 'configure'
+                page = browser.new_page()
+                # Save photo/font transfer on the portals; challenge resources on other hosts are left alone.
+                page.route('**/*', lambda route: route.abort()
+                           if route.request.resource_type in ('image', 'media', 'font')
+                           and urlsplit(route.request.url).hostname in self.allowed_hosts
+                           else route.continue_())
+                self.session['page'] = page
+            page = self.session['page']
+            self.session['pages'] += 1
+            phase = 'navigate'
+            response = page.goto(transport_url(url), wait_until='domcontentloaded', timeout=60_000)
+            phase = 'content'
+            return self.read_page(page, url, response)
+        except BrowserFailure as exc:
+            if str(exc) not in SESSION_SAFE_FAILURES:
+                self.close()
+            raise
+        except Exception as exc:
+            self.close()
+            raise self.classify(exc, phase) from None
+
+    def classify(self, exc, phase):
+        # Playwright errors can contain auth headers and CDP endpoints. Only
+        # fixed classifications leave this transport, never the raw error.
+        message = str(exc)
+        if 'ECONNREFUSED' in message:
+            self.unavailable = True
+            return BrowserFailure('browser_network_port_refused')
+        if any(code in message for code in ('401 Unauthorized', '407', 'auth_failed')):
+            self.unavailable = True
+            return BrowserFailure('browser_authentication_failed')
+        if 'ERR_ABORTED' in message:
+            return BrowserFailure('browser_navigation_aborted')
+        if 'Execution context was destroyed' in message:
+            return BrowserFailure('browser_page_context_changed')
+        if 'has been closed' in message or 'Connection closed' in message:
+            return BrowserFailure('browser_session_closed')
+        if type(exc).__name__ == 'TimeoutError':
+            return BrowserFailure('browser_' + phase + '_timeout')
+        return BrowserFailure('browser_' + phase + '_failed')
+
+    def read_page(self, page, url, response):
+        deadline = time.monotonic() + 30
+        while re.search(r'just a moment|checking your browser', page.title(), re.I):
+            if time.monotonic() >= deadline:
+                raise BrowserFailure('browser_challenge_not_resolved')
+            page.wait_for_timeout(1000)
+        if (urlsplit(url).hostname in ('realitica.com', 'www.realitica.com') and
+                (response is None or response.status not in (404, 410, 429))):
+            selector = '#listing_body' if '/listing/' in urlsplit(url).path else 'a[href*="/listing/"]'
+            # AWS-style 202 pages may have a blank/ordinary title.
+            # Wait for source content, within the same challenge budget.
+            # An expired/deleted ad resolves the challenge to a normal page
+            # without #listing_body ("Oglas Nije Pronađen"): report it as
+            # gone instead of as an unresolved challenge.
+            slices = 0
+            while not page.locator(selector).count():
+                if selector == '#listing_body' and REALITICA_NOT_FOUND.search(str(page.content())):
+                    raise BrowserFailure('realitica_listing_not_found')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or slices >= 20:
+                    raise BrowserFailure('browser_challenge_not_resolved')
+                slices += 1
+                try:
+                    page.wait_for_selector(selector, state='attached',
+                                           timeout=max(1, int(min(2, remaining) * 1000)))
+                    break
+                except Exception as exc:
+                    if type(exc).__name__ != 'TimeoutError':
+                        raise
+        if response and response.status == 429:
+            raise BrowserFailure('browser_source_http_429')
+        # A provider challenge can reload the page; accept only an
+        # actual listing/search DOM, validated by the caller as well.
+        final = page.url
+        if urlsplit(final).scheme != 'https' or urlsplit(final).hostname not in self.allowed_hosts:
+            raise BrowserFailure('browser_redirect_host_invalid')
+        body = page.content().encode()
+        if len(body) > self.max_body:
+            raise BrowserFailure('browser_response_too_large')
+        if response and response.status >= 400:
+            if response.status != 403 or not page.locator('h1, #listing_body, a[href*="/id-"]').count():
+                raise BrowserFailure('browser_source_http_' + str(response.status))
+        return body, final, 'brightdata_browser_api'
 
     def account_get(self, path, params=None):
         url = 'https://api.brightdata.com' + path
@@ -67,6 +196,8 @@ class BrowserAPI:
         except ImportError:
             raise BrowserFailure('install_playwright_for_browser_api') from None
         headers = self.auth_headers()
+        if self.keep_session and not binary:
+            return self.kept_get(url, headers)
         phase = 'connect'
         try:
             with sync_playwright() as p:
@@ -117,71 +248,13 @@ class BrowserAPI:
                         if len(data) > self.max_body:
                             raise BrowserFailure('browser_response_too_large')
                         return data, final, 'brightdata_browser_api'
-                    deadline = time.monotonic() + 30
-                    while re.search(r'just a moment|checking your browser', page.title(), re.I):
-                        if time.monotonic() >= deadline:
-                            raise BrowserFailure('browser_challenge_not_resolved')
-                        page.wait_for_timeout(1000)
-                    if (urlsplit(url).hostname in ('realitica.com', 'www.realitica.com') and
-                            (response is None or response.status not in (404, 410, 429))):
-                        selector = '#listing_body' if '/listing/' in urlsplit(url).path else 'a[href*="/listing/"]'
-                        # AWS-style 202 pages may have a blank/ordinary title.
-                        # Wait for source content, within the same challenge budget.
-                        # An expired/deleted ad resolves the challenge to a normal page
-                        # without #listing_body ("Oglas Nije Pronađen"): report it as
-                        # gone instead of as an unresolved challenge.
-                        slices = 0
-                        while not page.locator(selector).count():
-                            if selector == '#listing_body' and REALITICA_NOT_FOUND.search(str(page.content())):
-                                raise BrowserFailure('realitica_listing_not_found')
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0 or slices >= 20:
-                                raise BrowserFailure('browser_challenge_not_resolved')
-                            slices += 1
-                            try:
-                                page.wait_for_selector(selector, state='attached',
-                                                       timeout=max(1, int(min(2, remaining) * 1000)))
-                                break
-                            except Exception as exc:
-                                if type(exc).__name__ != 'TimeoutError':
-                                    raise
-                    if response and response.status == 429:
-                        raise BrowserFailure('browser_source_http_429')
-                    # A provider challenge can reload the page; accept only an
-                    # actual listing/search DOM, validated by the caller as well.
-                    final = page.url
-                    if urlsplit(final).scheme != 'https' or urlsplit(final).hostname not in self.allowed_hosts:
-                        raise BrowserFailure('browser_redirect_host_invalid')
-                    body = page.content().encode()
-                    if len(body) > self.max_body:
-                        raise BrowserFailure('browser_response_too_large')
-                    if response and response.status >= 400:
-                        if response.status != 403 or not page.locator('h1, #listing_body, a[href*="/id-"]').count():
-                            raise BrowserFailure('browser_source_http_' + str(response.status))
-                    return body, final, 'brightdata_browser_api'
+                    return self.read_page(page, url, response)
                 finally:
                     browser.close()
         except BrowserFailure:
             raise
         except Exception as exc:
-            # Playwright errors can contain auth headers and CDP endpoints. Only
-            # fixed classifications leave this transport, never the raw error.
-            message = str(exc)
-            if 'ECONNREFUSED' in message:
-                self.unavailable = True
-                raise BrowserFailure('browser_network_port_refused') from None
-            if any(code in message for code in ('401 Unauthorized', '407', 'auth_failed')):
-                self.unavailable = True
-                raise BrowserFailure('browser_authentication_failed') from None
-            if 'ERR_ABORTED' in message:
-                raise BrowserFailure('browser_navigation_aborted') from None
-            if 'Execution context was destroyed' in message:
-                raise BrowserFailure('browser_page_context_changed') from None
-            if 'has been closed' in message or 'Connection closed' in message:
-                raise BrowserFailure('browser_session_closed') from None
-            if type(exc).__name__ == 'TimeoutError':
-                raise BrowserFailure('browser_' + phase + '_timeout') from None
-            raise BrowserFailure('browser_' + phase + '_failed') from None
+            raise self.classify(exc, phase) from None
 
     def get_image(self, url):
         return self.get(url, binary=True)

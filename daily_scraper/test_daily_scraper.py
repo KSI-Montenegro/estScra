@@ -430,6 +430,66 @@ class DailyTests(unittest.TestCase):
             with self.assertRaisesRegex(BrowserFailure,'^browser_challenge_not_resolved$'):api.get(page.url)
         browser.close.assert_called_once()
 
+    def kept_api(self, title='Realitica', count=1):
+        api = BrowserAPI('key', 'browser', scraper.ALLOWED_HOSTS, keep_session=True)
+        manager = MagicMock()
+        playwright = manager.start.return_value
+        browser = playwright.chromium.connect_over_cdp.return_value
+        page = browser.new_page.return_value
+        page.url = 'https://www.realitica.com/hr/listing/123'
+        page.title.return_value = title
+        page.locator.return_value.count.return_value = count
+        page.goto.return_value.status = 200
+        page.content.return_value = '<div id="listing_body"><h2>Property</h2></div>'
+        return api, manager, playwright, browser, page
+
+    def test_kept_session_reuses_one_browser_for_many_pages(self):
+        api, manager, playwright, browser, page = self.kept_api()
+        with patch.object(api, 'auth_headers', return_value={'Authorization': 'Basic masked'}), \
+             patch('playwright.sync_api.sync_playwright', return_value=manager), patch('atexit.register'):
+            for _ in range(3):
+                self.assertIn(b'listing_body', api.get(page.url)[0])
+            self.assertEqual(playwright.chromium.connect_over_cdp.call_count, 1)
+            self.assertEqual(page.goto.call_count, 3)
+            page.route.assert_called_once()
+            browser.close.assert_not_called()
+            api.close()
+        browser.close.assert_called_once()
+        playwright.stop.assert_called_once()
+
+    def test_kept_session_reconnects_after_a_failed_check_but_not_after_a_removed_ad(self):
+        api, manager, playwright, browser, page = self.kept_api(count=0)
+        page.wait_for_selector.side_effect = TimeoutError('not resolved')
+        with patch.object(api, 'auth_headers', return_value={'Authorization': 'Basic masked'}), \
+             patch('playwright.sync_api.sync_playwright', return_value=manager), patch('atexit.register'):
+            page.content.return_value = '<h1>Oglas Nije Pronađen</h1>'
+            with self.assertRaisesRegex(BrowserFailure, '^realitica_listing_not_found$'):
+                api.get(page.url)
+            browser.close.assert_not_called()
+            page.content.return_value = '<div>still checking</div>'
+            with self.assertRaisesRegex(BrowserFailure, '^browser_challenge_not_resolved$'):
+                api.get(page.url)
+            browser.close.assert_called_once()
+            playwright.stop.assert_called_once()
+            page.locator.return_value.count.return_value = 1
+            page.content.return_value = '<div id="listing_body"></div>'
+            api.get(page.url)
+        self.assertEqual(playwright.chromium.connect_over_cdp.call_count, 2)
+
+    def test_kept_session_is_replaced_after_its_page_limit_and_errors_stay_redacted(self):
+        import brightdata_browser
+        api, manager, playwright, browser, page = self.kept_api()
+        with patch.object(api, 'auth_headers', return_value={'Authorization': 'Basic masked'}), \
+             patch('playwright.sync_api.sync_playwright', return_value=manager), patch('atexit.register'), \
+             patch.object(brightdata_browser, 'SESSION_PAGES', 2):
+            for _ in range(3):
+                api.get(page.url)
+            self.assertEqual(playwright.chromium.connect_over_cdp.call_count, 2)
+            page.goto.side_effect = RuntimeError('Target page, context or browser has been closed secret-password')
+            with self.assertRaisesRegex(BrowserFailure, '^browser_session_closed$'):
+                api.get(page.url)
+        self.assertIsNone(api.session)
+
     def test_image_challenge_waits_for_main_image_response_and_rejects_subresources(self):
         api=BrowserAPI('key','browser',scraper.ALLOWED_HOSTS);manager=MagicMock()
         browser=manager.__enter__.return_value.chromium.connect_over_cdp.return_value
