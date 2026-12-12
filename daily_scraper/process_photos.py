@@ -176,6 +176,78 @@ def decode(data):
         return np.asarray(ImageOps.exif_transpose(image).convert('RGB'))
 
 
+# Margin around the cleaned area, as a share of the photo's longer side (at least 16 px).
+CLEANED_AREA_MARGIN = .04
+
+
+def cleaned_area(analysis, key):
+    """Where cleaning changed the photo, from the original's check: the Oglasi stamp box, or the Patuljak
+    overlay (mascot and its tagline) of a strongly matched logo with no brand text. None keeps the strict
+    any-text rule."""
+    analysis = analysis or {}
+    width, height = analysis.get('width'), analysis.get('height')
+    if not width or not height:
+        return None
+    if key.startswith('oglasi_'):
+        meta = analysis.get('portal_mask_metadata') or {}
+        box = meta.get('overlay_box_original_pixels') if meta.get('eligible') else None
+        if any(hit.get('brand') not in (None, 'oglasi') or hit.get('kind') == 'agency' for hit in analysis.get('hits', [])):
+            box = None
+    else:
+        logo = analysis.get('box') or []
+        if float(analysis.get('score') or 0) < .85 or analysis.get('hits') or len(logo) != 4:
+            return None
+        # The same mask the repair used (it depends only on the logo box and the photo size).
+        _, meta = build_mask({'logo_template_score': analysis['score'], 'logo_box_original_pixels': json.dumps(logo),
+                              'ocr_hits_json': '[]', 'triage_group': 'known_logo_template_candidate'},
+                             np.zeros((int(height), int(width), 1), np.uint8))
+        if not meta.get('eligible'):
+            return None
+        a, b, c, d = meta['overlay_box_original_pixels']
+        box = [min(a, logo[0]), min(b, logo[1]), max(c, logo[2]), max(d, logo[3])]
+    if not box or len(box) != 4:
+        return None
+    return {'box': [float(v) for v in box], 'width': width, 'height': height}
+
+
+def unclassified_text(words, area=None, width=0, height=0):
+    """Text that holds a photo. Originals: any word of 3+ letters at confidence 45+. A cleaned photo with a
+    known cleaned area: such a word inside the area (plus a margin), or elsewhere only a word of 4+ letters
+    at confidence 60+, the rule the original already passed (cleaning changes nothing outside the area).
+    Returns (holds, words_ignored)."""
+    weak = [w for w in words if w['confidence'] >= 45 and len(token(w['text'])) >= 3]
+    if not area:
+        return bool(weak), 0
+    sx, sy = width / area['width'], height / area['height']
+    x1, y1, x2, y2 = area['box']
+    x1, x2, y1, y2 = x1 * sx, x2 * sx, y1 * sy, y2 * sy
+    margin = max(16., CLEANED_AREA_MARGIN * max(width, height))
+    def counts(w):
+        a, b, c, d = w['box_original_pixels']
+        cx, cy = (a + c) / 2, (b + d) / 2
+        inside = x1 - margin <= cx <= x2 + margin and y1 - margin <= cy <= y2 + margin
+        return inside or (w['confidence'] >= 60 and len(token(w['text'])) >= 4)
+    held = [w for w in weak if counts(w)]
+    return bool(held), len(weak) - len(held)
+
+
+def stale_delivered_text_hold(row, key):
+    """A cleaned photo held only for generic text, checked before the cleaned-area rule (Dec 2026): OCR read
+    floors, foliage and walls as words. Checked once more; the new check records scene_text_ignored."""
+    out = ((row.get('delivered_watermark_analysis') or {}).get('analysis') or {})
+    return (is_cleaned(row) and bool(row.get('publication_hold'))
+            and row.get('error_code') == 'residual_mark_or_unclassified_overlay'
+            and out.get('reason') == 'unclassified_text' and not out.get('hits')
+            and 'scene_text_ignored' not in out
+            and cleaned_area(((row.get('watermark_analysis') or {}).get('analysis')), key) is not None)
+
+
+def requeue_delivered_text(state):
+    for key, prop in state['properties'].items():
+        if prop.get('phase') != 'pending' and any(stale_delivered_text_hold(r, key) for r in prop.get('images', {}).values()):
+            prop['phase'] = 'pending'
+
+
 def uncertain_text_sample(sample):
     """Only generic text uncertainty qualifies; known logo/brand evidence stays held."""
     try:
@@ -258,7 +330,8 @@ class Detector:
             raise ValueError('Template digest mismatch')
         self.template = np.asarray(Image.open(io.BytesIO(data)).convert('RGB')) if template is None else template
 
-    def analyze(self, data, mask_only=False, source=None):
+    def analyze(self, data, mask_only=False, source=None, area=None):
+        # area: the cleaned area of a delivered edit (see cleaned_area); narrows the text rule.
         rgb = decode(data)
         height, width = rgb.shape[:2]
         if min(width, height) < 100:
@@ -268,7 +341,7 @@ class Detector:
             _, meta = portal_mask(rgb, 'oglasi')
             words = ocr(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), 'tesseract', 30)
             hits = brand_hits(words, width, height)+agency_hits(words,width,height)
-            text_found = any(w['confidence'] >= 45 and len(token(w['text'])) >= 3 for w in words)
+            text_found, ignored = unclassified_text(words, area, width, height)
             outside = False
             if meta['eligible']:
                 x1,y1,x2,y2 = meta['overlay_box_original_pixels']
@@ -284,7 +357,7 @@ class Detector:
                     'reason':'oglasi_calibrated_center' if meta['eligible'] else 'unclassified_text' if text_found else 'oglasi_expected_stamp_not_located',
                     'score':0., 'box':[], 'hits':hits, 'width':width, 'height':height,
                     'other_text_detected':text_found, 'unsupported_text_outside_portal':outside,
-                    'portal_mask_metadata':meta}
+                    'portal_mask_metadata':meta, **({'scene_text_ignored':ignored} if area else {})}
         try:
             score, box, _ = match_image(rgb, self.template)
         except ValueError:
@@ -298,18 +371,19 @@ class Detector:
                     'score': float(score), 'box': box, 'hits': [], 'width': width, 'height': height}
         words = ocr(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), 'tesseract', 30)
         hits = brand_hits(words, width, height)+agency_hits(words,width,height)
-        text_found = any(w['confidence'] >= 45 and len(token(w['text'])) >= 3 for w in words)
+        text_found, ignored = unclassified_text(words, area, width, height)
         known = score >= .85 or bool(hits)
         return {'result': 'watermark_candidate' if known else 'needs_review' if text_found else 'sample_passed',
                 'reason': 'known_logo_or_brand' if known else 'unclassified_text' if text_found else 'no_detected_mark_in_sample',
                 'score': float(score), 'box': box, 'hits': hits,
-                'width': width, 'height': height, 'other_text_detected': text_found}
+                'width': width, 'height': height, 'other_text_detected': text_found,
+                **({'scene_text_ignored': ignored} if area else {})}
 
     def for_removal(self, data, source=None):
         return self.analyze(data, mask_only=True, source=source)
 
-    def for_property(self,data,source,delivered=False):
-        result=self.analyze(data,source='oglasi' if source=='oglasi' else None)
+    def for_property(self,data,source,delivered=False,area=None):
+        result=self.analyze(data,source='oglasi' if source=='oglasi' else None,area=area if delivered else None)
         if source=='patuljak' and not delivered and result.get('result')=='sample_passed':
             result={**result,'result':'needs_review','reason':'patuljak_expected_stamp_not_located'}
         return result
@@ -400,8 +474,51 @@ class PhotoWorker:
         return {'output_path':str(path),'output_sha256':digest,'output_bytes':len(encoded),'key':object_key,
                 'qc':proof,'mask_metadata':{'policy_id':portal_version}},''
 
-    def analyze_property(self, data, key, removal=False,delivered=False):
+    def check_existing_edit(self, key, row, base, analysis):
+        """Check an existing cleaned edit (base) as delivered and set row's hold fields from the result."""
+        delivered=self.downloader.get(base['cleaned_url'])
+        if sha(delivered)!=base.get('repair_output_sha256',base['cleaned_url'].rsplit('-',1)[-1].split('.')[0]):
+            raise PhotoFailure('cleaned_output_identity_mismatch')
+        out=self.analyze_property(delivered,key,delivered=True,area=cleaned_area(analysis,key))
+        if key.startswith('oglasi_') and out.get('reason')=='oglasi_expected_stamp_not_located':
+            out={**out,'result':'sample_passed','reason':'delivered_portal_stamp_not_detected'}
+        row['delivered_watermark_analysis']=analysis_record(out,sha(delivered))
+        if (reviewed_repair_matches(base) and row['delivered_watermark_analysis']['status']=='unknown'
+                and out.get('reason')=='unclassified_text' and not out.get('hits')):
+            # The exact same bytes already received a full-image visual
+            # review. Ordinary scene text cannot invalidate that review;
+            # new positive brand/logo evidence still revokes readiness.
+            fresh=row['delivered_watermark_analysis']
+            row['delivered_watermark_analysis']=copy.deepcopy(base['delivered_watermark_analysis'])
+            row['delivered_watermark_analysis']['latest_automated_check']=fresh
+        incident_hold=key in INCIDENT_PROPERTIES and not reviewed_repair_matches(row)
+        hold=(row['delivered_watermark_analysis']['status']!='clean' or incident_hold)
+        row.update(publication_hold=hold,ready_for_listing=not hold,
+                   pipeline_status='needs_review' if hold else 'ready_existing_cleaned',
+                   error_code='reported_image_requires_residual_review' if incident_hold else
+                              'residual_mark_or_unclassified_overlay' if hold else '')
+
+    def recheck_edit(self, key, number, done):
+        """A stale generic-text hold (stale_delivered_text_hold): only the edit is checked again. Its original
+        keeps its stored, byte-bound check, so the portal is not asked for it again."""
+        row=copy.deepcopy(done)
+        try:
+            self.check_existing_edit(key,row,done,done['watermark_analysis']['analysis'])
+        except Exception as exc:
+            if str(exc)=='bucket_budget_exceeded':
+                raise PhotoFailure('bucket_budget_exceeded') from None
+            self.counts['edit_recheck_errors']+=1  # the hold stays as it was; tried again next run
+            return
+        decorate(row)
+        self.state['properties'][key]['images'][number]=row
+        self.counts['edits_rechecked']+=1
+        self.counts['edits_released' if not row['publication_hold'] else 'edits_still_held']+=1
+        self.checkpoint()
+
+    def analyze_property(self, data, key, removal=False,delivered=False,area=None):
         if hasattr(self.detector,'for_property'):
+            if area:
+                return self.detector.for_property(data,key.split('_',1)[0],delivered,area=area)
             return self.detector.for_property(data,key.split('_',1)[0],delivered)
         if key.startswith('oglasi_'):
             return self.detector.analyze(data, source='oglasi')
@@ -471,6 +588,9 @@ class PhotoWorker:
             number = str(item['image_number'])
             done = prop['images'].get(number)
             if done and done.get('upload_confirmed') and checked(done) and done.get('pipeline_status') != 'deferred_cleanup':
+                if stale_delivered_text_hold(done, key) and self.counts['images_processed'] < self.max_images:
+                    self.counts['images_processed'] += 1
+                    self.recheck_edit(key, number, done)
                 continue
             base = copy.deepcopy(done or existing.get(number, {}))
             if self.counts['images_processed'] >= self.max_images:
@@ -519,32 +639,12 @@ class PhotoWorker:
                 if is_cleaned(base):
                     # Existing edits are inspected as delivered, not assumed clear.
                     row.update(selected_version='cleaned',active_url=base['cleaned_url'],reused_existing=True)
-                    delivered=self.downloader.get(base['cleaned_url'])
-                    if sha(delivered)!=base.get('repair_output_sha256',base['cleaned_url'].rsplit('-',1)[-1].split('.')[0]):
-                        raise PhotoFailure('cleaned_output_identity_mismatch')
-                    out=self.analyze_property(delivered,key,delivered=True)
-                    if key.startswith('oglasi_') and out.get('reason')=='oglasi_expected_stamp_not_located':
-                        out={**out,'result':'sample_passed','reason':'delivered_portal_stamp_not_detected'}
-                    row['delivered_watermark_analysis']=analysis_record(out,sha(delivered))
-                    if (reviewed_repair_matches(base) and row['delivered_watermark_analysis']['status']=='unknown'
-                            and out.get('reason')=='unclassified_text' and not out.get('hits')):
-                        # The exact same bytes already received a full-image visual
-                        # review. Ordinary scene text cannot invalidate that review;
-                        # new positive brand/logo evidence still revokes readiness.
-                        fresh=row['delivered_watermark_analysis']
-                        row['delivered_watermark_analysis']=copy.deepcopy(base['delivered_watermark_analysis'])
-                        row['delivered_watermark_analysis']['latest_automated_check']=fresh
-                    incident_hold=key in INCIDENT_PROPERTIES and not reviewed_repair_matches(row)
-                    hold=(row['delivered_watermark_analysis']['status']!='clean' or incident_hold)
-                    row.update(publication_hold=hold,ready_for_listing=not hold,
-                               pipeline_status='needs_review' if hold else 'ready_existing_cleaned',
-                               error_code='reported_image_requires_residual_review' if incident_hold else
-                                          'residual_mark_or_unclassified_overlay' if hold else '')
+                    self.check_existing_edit(key,row,base,analysis)
                 elif held:
                     repaired,reason=self.repair(key,item,data,analysis)
                     if repaired:
                         content=Path(repaired['output_path']).read_bytes()
-                        out=self.analyze_property(content,key,delivered=True)
+                        out=self.analyze_property(content,key,delivered=True,area=cleaned_area(analysis,key))
                         if key.startswith('oglasi_') and out.get('reason')=='oglasi_expected_stamp_not_located':
                             out={**out,'result':'sample_passed','reason':'delivered_portal_stamp_not_detected'}
                         output_analysis=analysis_record(out,sha(content))
@@ -691,6 +791,7 @@ def main():
         requeue_uncertain_text(state)
         requeue_oglasi(state)
         requeue_per_image(state)
+        requeue_delivered_text(state)
         settings = r2_settings()
         store = None
         if args.upload:
