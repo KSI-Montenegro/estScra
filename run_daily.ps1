@@ -132,7 +132,12 @@ if ($hasR2 -and $hasTess) {
     # Ads the owner confirmed sold/rented (GRADEN CRM list, see daily_scraper\owner_removed.py) are dropped from
     # every feed automatically; their photos are deleted only by hand: daily_scraper\delete_owner_removed.py --apply
     Stage 'prune-snapshots' "prune_snapshots.py --apply"
-    Stage 'photos' "daily_scraper\process_photos.py --execute --upload --max-properties 300 --max-images 1500 --max-clean-images 300 --max-runtime-seconds 2700 --max-image-api-requests 100"
+    # The run starts 11:00 and must be done by 20:00: photos get all the time left until 19:30 (they overrun
+    # their limit by ~5 min, publish takes ~10 min), at least 10 minutes on a late start. The count caps are
+    # high so time is the limit; Bright Data image requests stay capped at 100.
+    $photoSecs = [math]::Max(600, [int]((Get-Date -Hour 19 -Minute 30 -Second 0) - (Get-Date)).TotalSeconds)
+    Log "Photo time budget: $photoSecs s (until 19:30)"
+    Stage 'photos' "daily_scraper\process_photos.py --execute --upload --max-properties 400 --max-images 4000 --max-clean-images 4000 --max-runtime-seconds $photoSecs --max-image-api-requests 100"
     Stage 'publish' "daily_scraper\contact_enrichment.py --publish"
 } else {
     Log "SKIPPED photos + publish: needs R2_* values in .env and Tesseract installed (R2 ok=$hasR2, tesseract ok=$hasTess)"

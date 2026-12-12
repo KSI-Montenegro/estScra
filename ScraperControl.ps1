@@ -1,5 +1,5 @@
 ﻿# Property Scraper control panel.
-#  - Activate / Pause the daily 20:00 (Belgrade) Task Scheduler job.
+#  - Activate / Pause the daily 11:00-20:00 (Belgrade) Task Scheduler job.
 #  - Shows every run from the local logs (logs\run-*.log, logs\test-*.log): result, each stage with what it did,
 #    and the error text for failed stages. Older runs whose log was cleaned up come from logs\history.csv.
 # Pausing only disables the scheduled job; a run already in progress is not stopped.
@@ -254,7 +254,7 @@ function Refresh-Status {
     else { $status.Text = $(if ($running) { 'PAUSED - finishing a run' } else { 'PAUSED' }); $status.ForeColor = $orange }
     $next = if ($isOn -and $i.NextRunTime -gt (Get-Date).AddYears(-1)) { $i.NextRunTime.ToString('ddd dd MMM, HH:mm') } else { '-' }
     $last = if ($i.LastRunTime -gt (Get-Date).AddYears(-1)) { $i.LastRunTime.ToString('ddd dd MMM, HH:mm') + $(if ($i.LastTaskResult -eq 0) { ' (OK)' } elseif ($i.LastTaskResult -eq 267009) { ' (running)' } else { ' (some steps failed)' }) } else { 'never' }
-    $info.Text = "Schedule: every day 20:00 (Belgrade)`nNext run: $next`nLast scheduled run: $last"
+    $info.Text = "Schedule: every day 11:00, done by 20:00 (Belgrade)`nNext run: $next`nLast scheduled run: $last"
     $btnOn.Enabled = -not $isOn; $btnOff.Enabled = $isOn
 }
 
