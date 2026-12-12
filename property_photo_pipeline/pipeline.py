@@ -91,11 +91,23 @@ def optimize(data, target, maximum, quality_floor):
             im = im.resize(size, Image.Resampling.LANCZOS)
 
 
+def replace_file(tmp, path, tries=20, wait=.5):
+    # On Windows the rename fails with "Access is denied" while another process (a reader, antivirus,
+    # the indexer) has the target open; on Dec 12 that crashed a 2.5 h photo run at its checkpoint.
+    for attempt in range(tries):
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(wait)
+
+
 def atomic_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.tmp')
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    replace_file(tmp, path)
 
 
 def write_json(path, data):
@@ -106,7 +118,7 @@ def write_json(path, data):
     with tmp.open('w', encoding='utf-8', newline='\n') as fh:
         json.dump(data, fh, indent=2, ensure_ascii=False)
         fh.write('\n')
-    os.replace(tmp, path)
+    replace_file(tmp, path)
 
 
 def prepare(args):

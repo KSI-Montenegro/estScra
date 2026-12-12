@@ -4,12 +4,12 @@ Dry run by default: prints what it would delete and the total size, deletes noth
     python prune_snapshots.py            # dry run
     python prune_snapshots.py --apply    # delete, in batches of at most 500 keys
 
-Deletes ONLY keys matching  graden-imports/(listings|property-photos)/<24 hex>/<file>
+Deletes ONLY keys matching  graden-imports/(listings|property-photos|property-photos/daily)/<24 hex>/<file>
 whose snapshot id is not kept. Kept, always:
-  - the ids the two live latest.json files point to (re-read at start AND again right before deleting)
+  - the ids the three live latest.json files point to (re-read at start AND again right before deleting)
   - the 3 newest snapshots of each kind (by newest LastModified in the folder)
   - the ids the GRADEN database names as a lead's source (KEEP_REFERENCED below, checked 2026-11-17)
-Never lists or touches anything else in the bucket (properties/, daily/, drafts/, the site's photo folders,
+Never lists or touches anything else in the bucket (properties/, drafts/, the site's photo folders,
 latest.json files).
 
 Credentials: read from the environment / .env in the repo root, the same way daily_scraper/photo_catalog.py
@@ -25,8 +25,13 @@ import urllib.request
 
 BUCKET = 'graden-property-photos'
 PUBLIC = 'https://pub-f3c0e65ac46b487d83f5dfb93b1c90b8.r2.dev/'
-KINDS = ('listings', 'property-photos')
-KEY_RE = re.compile(r'^graden-imports/(listings|property-photos)/([0-9a-f]{24})/[^/]+$')
+# kind -> folder. 'daily' (the daily photo feed GRADEN imports) was added 2026-12-12 with the user's OK,
+# when its ~90 old versions (7 GB) filled the 15 GB budget. A patched daily/latest.json can name files in
+# more than one version folder; live_ids keeps every one it names.
+KINDS = {'listings': 'graden-imports/listings/', 'property-photos': 'graden-imports/property-photos/',
+         'daily': 'graden-imports/property-photos/daily/'}
+KEY_RE = re.compile(r'^graden-imports/(listings|property-photos|property-photos/daily)/([0-9a-f]{24})/[^/]+$')
+KIND_OF = {'listings': 'listings', 'property-photos': 'property-photos', 'property-photos/daily': 'daily'}
 KEEP_NEWEST = 3
 # Named as a lead's source in the GRADEN database (outreach_leads.import_data.provenance.feed and
 # outreach_leads.scraper.feed). Labels only, never fetched, but kept as the audit trail (about 0.1 GB).
@@ -46,9 +51,9 @@ def live_ids(s3):
     """The snapshot ids both latest.json files point to right now (read via S3; the public r2.dev URL
     returns 403 to Python's default user agent)."""
     ids = set()
-    for kind in KINDS:
-        body = s3.get_object(Bucket=BUCKET, Key=f'graden-imports/{kind}/latest.json')['Body'].read().decode()
-        found = set(re.findall(rf'graden-imports/{kind}/([0-9a-f]{{24}})/', body))
+    for kind, folder in KINDS.items():
+        body = s3.get_object(Bucket=BUCKET, Key=folder + 'latest.json')['Body'].read().decode()
+        found = set(re.findall(re.escape(folder) + r'([0-9a-f]{24})/', body))
         if not found:
             sys.exit(f'STOP: {kind}/latest.json names no snapshot; refusing to delete anything')
         ids |= found
@@ -62,7 +67,7 @@ def plan(objects, live):
         m = KEY_RE.match(o['Key'])
         if not m:
             continue  # latest.json, daily/, anything not a 24-hex snapshot folder: never touched
-        kind, sid = m.groups()
+        kind, sid = KIND_OF[m.group(1)], m.group(2)
         f = folders.setdefault((kind, sid), {'keys': [], 'size': 0, 'newest': None})
         f['keys'].append(o['Key'])
         f['size'] += o['Size']
@@ -100,11 +105,11 @@ def client():
 
 
 def list_snapshots(s3):
-    out = []
-    for kind in KINDS:
-        for page in s3.get_paginator('list_objects_v2').paginate(Bucket=BUCKET, Prefix=f'graden-imports/{kind}/'):
-            out += page.get('Contents', [])
-    return out
+    out = {}
+    for folder in KINDS.values():  # daily/ sits inside property-photos/: dedupe by key
+        for page in s3.get_paginator('list_objects_v2').paginate(Bucket=BUCKET, Prefix=folder):
+            out.update({o['Key']: o for o in page.get('Contents', [])})
+    return list(out.values())
 
 
 def main():
