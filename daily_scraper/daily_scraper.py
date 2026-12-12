@@ -66,6 +66,8 @@ class FetchFailure(Exception):
 # dropping ~250 of 300 ads. 60 requests at 1.5 s went through.
 HOST_INTERVALS = {'estitor.com': 1.5, 'www.estitor.com': 1.5}
 RATE_LIMIT_WAIT = 60
+# Direct connection failures in a row before a host counts as blocking us and stays on the browser.
+DIRECT_FAILURES_BLOCK = 3
 
 
 class Fetcher:
@@ -75,6 +77,8 @@ class Fetcher:
         self.next_request = {}
         self.host_interval = {}
         self.backed_off = set()
+        self.retry_after = None
+        self.direct_failures = {}
         self.paused = set()
         self.api_blocked = False
         self.counts = Counter()
@@ -109,14 +113,41 @@ class Fetcher:
                 return result
             except BrowserFailure as exc:
                 code = str(exc)
-                if code == 'browser_source_http_429':
-                    self.paused.add(urlsplit(url).hostname)
                 if attempt == 0 and code in transient:
                     self.counts['browser_retries'] += 1
                     print(json.dumps({'event': 'browser_retry', 'host': urlsplit(url).hostname, 'code': code}), flush=True)
                     time.sleep(1)
                     continue
                 raise FetchFailure(code) from None
+
+    def back_off(self, host):
+        """First 429 from a host this run: wait, halve its pace, let it try direct again, and say to retry.
+        A second 429 pauses the host for the rest of the run."""
+        if host in self.backed_off:
+            self.paused.add(host)
+            return False
+        self.backed_off.add(host)
+        wait = self.retry_after if self.retry_after is not None else RATE_LIMIT_WAIT
+        self.retry_after = None
+        self.counts['rate_limit_backoffs'] += 1
+        print(json.dumps({'event': 'rate_limit_backoff', 'host': host, 'wait_seconds': wait}), flush=True)
+        self.host_interval[host] = 2 * max(self.interval, HOST_INTERVALS.get(host, 0))
+        # Dec 9: Estitor's 429 came through the kept browser session (one exit IP) after one failed direct
+        # request had moved it there; direct still worked, so the retry starts direct again.
+        self.browser_hosts.discard(host)
+        time.sleep(wait)
+        self.next_request[host] = 0
+        return True
+
+    def via_browser(self, url, force_api=False, sticky=True):
+        try:
+            return self.browser_get(url, sticky)
+        except FetchFailure as exc:
+            if str(exc) == 'browser_source_http_429':
+                if self.back_off(urlsplit(url).hostname):
+                    return self.get(url, force_api)
+                raise FetchFailure('source_http_429') from None
+            raise
 
     def get(self, url, force_api=False):
         host = urlsplit(url).hostname
@@ -127,7 +158,9 @@ class Fetcher:
         time.sleep(max(0, self.next_request.get(host, 0) - time.monotonic()))
         self.next_request[host] = time.monotonic() + self.host_interval.get(host, max(self.interval, HOST_INTERVALS.get(host, 0)))
         if self.mode == 'browser' or (self.mode != 'direct' and host in self.browser_hosts):
-            return self.browser_get(url)
+            return self.via_browser(url, force_api)
+        # Did the site refuse us (stay on the browser) or did one request just fail (go back to direct next time)?
+        blocked = True
         if self.mode != 'always' and not force_api:
             try:
                 with urlopen(Request(transport_url(url), headers={'User-Agent': UA}), timeout=30) as response:
@@ -141,32 +174,31 @@ class Fetcher:
                     raise FetchFailure('unexpected_redirect_host')
                 if status == 200 and body.strip() and not waf:
                     self.counts['direct_requests'] += 1
+                    self.direct_failures.pop(host, None)
                     return body, final, 'direct_https'
                 # e.g. Realitica's CloudFront WAF answers 202 + empty body (x-amzn-waf-action: challenge);
                 # not a page, so fall through to the proxy/browser path instead of parsing nothing.
                 self.counts['direct_not_a_page'] += 1
             except HTTPError as exc:
-                if exc.code == 429 and host not in self.backed_off:
-                    # First 429 this run: wait, slow this host down, and try again instead of dropping it for the night.
-                    self.backed_off.add(host)
-                    try:
-                        wait = min(300, max(RATE_LIMIT_WAIT, int(exc.headers.get('Retry-After') or 0)))
-                    except (TypeError, ValueError):
-                        wait = RATE_LIMIT_WAIT
-                    self.counts['rate_limit_backoffs'] += 1
-                    print(json.dumps({'event': 'rate_limit_backoff', 'host': host, 'wait_seconds': wait}), flush=True)
-                    self.host_interval[host] = 2 * max(self.interval, HOST_INTERVALS.get(host, 0))
-                    time.sleep(wait)
-                    self.next_request[host] = 0
-                    return self.get(url, force_api)
                 if exc.code == 429:
-                    self.paused.add(host)
+                    # First 429 this run: wait, slow this host down, and try again instead of dropping it for the night.
+                    try:
+                        self.retry_after = min(300, max(RATE_LIMIT_WAIT, int(exc.headers.get('Retry-After') or 0)))
+                    except (TypeError, ValueError):
+                        self.retry_after = None
+                    if self.back_off(host):
+                        return self.get(url, force_api)
                     raise FetchFailure('source_http_429') from None
                 if exc.code in (404, 410) or self.mode == 'direct':
                     raise FetchFailure('source_http_' + str(exc.code)) from None
+                blocked = exc.code in (401, 403)
             except (URLError, TimeoutError, OSError):
                 if self.mode == 'direct':
                     raise FetchFailure('direct_connection_failed') from None
+                # Dec 9: one failed Estitor request moved the whole site to the browser for the night. Only a
+                # run of failures (Patuljak dropping every connection) counts as a block.
+                self.direct_failures[host] = self.direct_failures.get(host, 0) + 1
+                blocked = self.direct_failures[host] >= DIRECT_FAILURES_BLOCK
         if self.mode == 'direct':
             raise FetchFailure('direct_page_not_parseable')
         if not self.key:
@@ -174,7 +206,7 @@ class Fetcher:
         if (self.zone or '').lower() in ('', 'none'):
             # browser-only Bright Data account (no Web Unlocker zone): go straight to the remote browser
             if self.browser:
-                return self.browser_get(url, sticky=not force_api)
+                return self.via_browser(url, force_api, sticky=blocked and not force_api)
             raise FetchFailure('brightdata_no_zones_configured')
         if self.api_blocked:
             raise FetchFailure('brightdata_paused')
