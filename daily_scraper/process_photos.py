@@ -30,8 +30,9 @@ from match_known_logo import match_image
 from ocr_scan import ocr, brand_hits, token
 from watermark_mask import build_mask
 from remove_local import process_row, TorchInpainter
-from photo_catalog import R2Store, is_cleaned, csv_bytes, sha, reviewed_repair_matches
-from photo_queue import prepare, enqueue, ordered_pending
+from photo_catalog import R2Store, is_cleaned, csv_bytes, sha, reviewed_repair_matches, repair_proof_matches
+from photo_queue import prepare, enqueue, ordered_pending, lead_tier
+import photo_quality
 from brightdata_browser import BrowserAPI, BrowserFailure
 from url_utils import transport_url
 from watermark_policy import POLICY,analysis_record,checked,decorate,listing_summary,agency_hits,INCIDENT_PROPERTIES
@@ -509,6 +510,7 @@ class PhotoWorker:
                 raise PhotoFailure('bucket_budget_exceeded') from None
             self.counts['edit_recheck_errors']+=1  # the hold stays as it was; tried again next run
             return
+        self.measure(row)
         decorate(row)
         self.state['properties'][key]['images'][number]=row
         self.counts['edits_rechecked']+=1
@@ -523,6 +525,69 @@ class PhotoWorker:
         if key.startswith('oglasi_'):
             return self.detector.analyze(data, source='oglasi')
         return self.detector.analyze(data)
+
+    def measure(self, row):
+        """Record photo_quality for the row's released file when it is missing or belongs to an older file.
+        Reads the local copy, or the bucket's public copy; a file whose bytes do not match is left unmeasured."""
+        url, digest = row.get('active_url'), photo_quality.released_sha(row)
+        if not url or not digest or photo_quality.measured(row):
+            return False
+        try:
+            local = self.output / 'ready' / urlsplit(url).path.lstrip('/')
+            data = local.read_bytes() if local.exists() else b''
+            if sha(data) != digest:
+                if not safe_url(url, getattr(self.downloader, 'hosts', set())):
+                    return False
+                with self.downloader.opener.open(Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=30) as response:
+                    data = response.read(20_000_000)
+            if sha(data) != digest:
+                return False
+            row['photo_quality'] = photo_quality.analyze(data, digest)
+        except Exception:
+            self.counts['quality_measure_errors'] += 1  # unmeasured rows are measured again next run
+            return False
+        self.counts['quality_measured'] += 1
+        return True
+
+    def publishable_row(self, row):
+        """The offline part of R2Store.verify_image, so one old row cannot fail the whole catalog publish."""
+        for url_field, hash_field in (('source_copy_url', 'optimized_sha256'), ('cleaned_url', 'repair_output_sha256')):
+            url, digest = row.get(url_field), row.get(hash_field)
+            if url and (not url.startswith(self.store.public + '/properties/') or not digest
+                        or digest not in url.rsplit('/', 1)[-1]):
+                return False
+        return not is_cleaned(row) or repair_proof_matches(row)
+
+    def add_update(self, key, prop, status):
+        """Queue the property's rows for the shared catalog."""
+        images = prop['images']
+        update = {'property_key': key, 'listing_url': prop['listing_url'], 'watermark_sample': prop.get('sample', {}),
+                  'input_signature': prop['input_signature'],
+                  'photo_pipeline_version': OGLASI_VERSION if key.startswith('oglasi_') else VERSION,
+                  'photo_pipeline_status': status,
+                  'images': [r for r in images.values() if r.get('source_copy_url')],
+                  'unavailable': [r for r in images.values() if not r.get('source_copy_url')]}
+        update.update(listing_summary(list(images.values()), len(prop['input_images']), key))
+        self.updates[key] = update
+
+    def measure_finished(self, keys=None):
+        """Measure released photos of properties the run does not reprocess (their phase is not pending),
+        and queue each changed property for the catalog. `keys` limits and orders the properties."""
+        props, queued = self.state['properties'], 0
+        for key in (keys if keys is not None else list(props)):
+            prop = props.get(key)
+            if not prop or prop.get('phase') == 'pending' or not prop.get('images'):
+                continue
+            if self.time_exhausted():
+                break
+            changed = [self.measure(r) for r in prop['images'].values()]
+            if any(changed) and self.store and all(self.publishable_row(r) for r in prop['images'].values()
+                                                   if r.get('source_copy_url') and not r.get('reused_existing')):
+                self.add_update(key, prop, prop['phase'])
+                queued += 1
+                if queued % 200 == 0:
+                    self.checkpoint()  # the state file is large; save in batches
+        self.checkpoint()
 
     def process(self, prop):
         key = prop['property_key']
@@ -663,6 +728,7 @@ class PhotoWorker:
                         row['error_code']=reason
                         if reason in ('removal_run_limit','runtime_run_limit'):
                             row['pipeline_status']='deferred_cleanup'
+                self.measure(row)
                 decorate(row)
                 if not self.store:
                     row.update(ready_for_listing=False, pipeline_status='upload_pending', error_code='upload_not_requested')
@@ -686,16 +752,12 @@ class PhotoWorker:
                 self.counts['deferred_by_limits' if code == 'image_api_request_limit' else 'image_errors'] += 1
                 self.checkpoint()
         images = prop['images']
+        for row in images.values():
+            self.measure(row)
         pending = any(str(i['image_number']) not in images or images[str(i['image_number'])].get('pipeline_status') in ('retry', 'deferred_cleanup') for i in prop['input_images'])
         held = any(not r.get('ready_for_listing') for r in images.values())
         prop['phase'] = 'pending' if pending or not self.store else 'needs_review' if held else 'complete'
-        update = {'property_key': key, 'listing_url': prop['listing_url'], 'watermark_sample': prop.get('sample', {}),
-                  'input_signature': prop['input_signature'], 'photo_pipeline_version': version,
-                  'photo_pipeline_status': prop['phase'],
-                  'images': [r for r in images.values() if r.get('source_copy_url')],
-                  'unavailable': [r for r in images.values() if not r.get('source_copy_url')]}
-        update.update(listing_summary(list(images.values()),len(prop['input_images']),key))
-        self.updates[key] = update
+        self.add_update(key, prop, prop['phase'])
         self.checkpoint()
         print(json.dumps({'event': 'property_photos_processed', 'property_key': key, 'phase': prop['phase'],
                           'images': len(images), 'sample': prop.get('sample', {}).get('result', 'all_existing_cleaned')}), flush=True)
@@ -825,6 +887,10 @@ def main():
                 worker.checkpoint()
             if worker.counts['images_processed'] >= args.max_images or worker.time_exhausted():
                 break
+        # Photos released before the photo-quality checks existed are measured with the time left, leads first.
+        finished = sorted((p for p in state['properties'].values() if p['phase'] != 'pending'),
+                          key=lambda p: (p['property_key'] not in priority, lead_tier(p), p['property_key']))
+        worker.measure_finished([p['property_key'] for p in finished])
         summary = report(worker, args.output)
         if store and worker.updates:
             publication = store.publish(worker.updates)

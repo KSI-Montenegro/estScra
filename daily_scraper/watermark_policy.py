@@ -2,6 +2,8 @@
 import re
 import unicodedata
 
+import photo_quality
+
 POLICY = 'per-image-watermarks-v1'
 PORTALS = {'patuljak','estitor','realitica','oglasi'}
 AGENCIES = {'Kvadrat': ('kvadrat', 'kvadrat nekretnine'),
@@ -78,6 +80,20 @@ def ready(row):
     return checked(row) and row['watermark_analysis'].get('status')=='clean'
 
 
+def publishable(row):
+    """Ready after watermark checks, usable on the website, and not a copy of an earlier photo.
+    mark_duplicates() must have run on the row's listing first."""
+    return ready(row) and not photo_quality.issues(row) and not row.get('duplicate_of')
+
+
+def mark_quality(images):
+    """Flag duplicates among the listing's usable photos and record each row's quality outcome."""
+    photo_quality.mark_duplicates(images, lambda r: ready(r) and not photo_quality.issues(r))
+    for row in images:
+        row['quality_issues'] = photo_quality.issues(row) + (['duplicate'] if row.get('duplicate_of') else [])
+        row['publishable'] = publishable(row)
+
+
 def decorate(row):
     a=row.get('watermark_analysis') or {}
     out=row.get('delivered_watermark_analysis') or {}
@@ -95,6 +111,7 @@ def decorate(row):
 def listing_summary(images,expected_count,property_key=None):
     audited=[r for r in images if checked(r)]
     for row in audited:decorate(row)
+    mark_quality(images)
     agency_rows=[r for r in audited if r.get('watermark_agencies')]
     complete=expected_count>0 and len(audited)==expected_count
     all_agency=complete and len(agency_rows)==expected_count
@@ -109,8 +126,8 @@ def listing_summary(images,expected_count,property_key=None):
             'suggested_contact_queue':'agents' if all_agency or reported else 'unclassified',
             'agency_routing_reason':'agency_brand_on_every_original_photo' if all_agency else 'operator_reported_agency_watermark' if reported else None,
             'agency_identity_verified':False,
-            'ready_photo_count':sum(ready(r) for r in images),
-            'photos_ready_for_publication':sum(ready(r) for r in images)>=3}
+            'ready_photo_count':sum(publishable(r) for r in images),
+            'photos_ready_for_publication':sum(publishable(r) for r in images)>=3}
 
 
 def attach_photos(record,prop):
@@ -120,7 +137,10 @@ def attach_photos(record,prop):
     originals=row.get('source_image_urls',row.get('image_urls',[]))
     expected=max(len(originals),len(photos)+len(prop.get('unavailable',[])))
     state=listing_summary(photos,expected,row.get('property_key'))
-    urls=[r['active_url'] for r in photos if ready(r) and r.get('active_url')]
+    urls=[r['active_url'] for r in photos if publishable(r) and r.get('active_url')]
+    for r in photos:
+        # Consumers read this per photo; in the feed it means the photo is released.
+        r['ready_for_listing']=r['publishable']
     row.update(source_image_urls=originals,image_urls=urls,image_count=len(urls),photos=photos,
                ready_image_count=len(urls),held_image_count=max(0,expected-len(urls)),
                photo_queue_status=prop.get('photo_pipeline_status','pending'),
