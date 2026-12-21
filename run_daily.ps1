@@ -68,20 +68,47 @@ function Stage($name, $pyArgs) {
 
 $hasR2 = $env:R2_ACCESS_KEY_ID -and $env:R2_SECRET_ACCESS_KEY -and $env:R2_ENDPOINT_URL -and $env:R2_BUCKET_NAME -and $env:R2_PUBLIC_BASE_URL
 $hasTess = [bool](Get-Command tesseract -ErrorAction SilentlyContinue)
-# Is the Bright Data account usable (active, has credits, zones match .env)? If not, run without it tonight:
-# Patuljak/Estitor/Oglasi still scrape directly, Realitica is skipped. Switch keys with the control app
-# ("Change Bright Data key") or: python brightdata_setup.py --key NEW_KEY
-$bdLines = @()
-if ($env:BRIGHTDATA_API_KEY) {
-    $bdLines =& cmd.exe /c "`"$py`" brightdata_setup.py --check --no-test 2>&1"
-    $bdOk = ($LASTEXITCODE -eq 0)
-    if (-not $bdOk) { Remove-Item Env:BRIGHTDATA_API_KEY }
+# Is a Bright Data account usable (active, has credits, zones match .env)? The main account
+# (BRIGHTDATA_API_KEY/_ZONE/_BROWSER_ZONE) is checked first, then the fallback account (BRIGHTDATA_FALLBACK_*),
+# and the first usable one is put in BRIGHTDATA_API_KEY/_ZONE/_BROWSER_ZONE for the stages. With neither, the run
+# goes without Bright Data: Estitor/Oglasi still scrape directly, Realitica is skipped, Patuljak gets nothing
+# (it refuses direct requests since Dec 9). Set keys up with: python brightdata_setup.py --key NEW_KEY [--fallback]
+$bdAccounts = @(
+    @{ Name = 'main'; Flag = ''; Key = $env:BRIGHTDATA_API_KEY; Zone = $env:BRIGHTDATA_ZONE; Browser = $env:BRIGHTDATA_BROWSER_ZONE },
+    @{ Name = 'fallback'; Flag = '--fallback'; Key = $env:BRIGHTDATA_FALLBACK_API_KEY; Zone = $env:BRIGHTDATA_FALLBACK_ZONE; Browser = $env:BRIGHTDATA_FALLBACK_BROWSER_ZONE }
+) | Where-Object { $_.Key }
+$bdUsing = $null
+# Checks the accounts in order and puts the first usable one in BRIGHTDATA_API_KEY/_ZONE/_BROWSER_ZONE; returns
+# $true if one is usable. Logs every check, or with -Quiet (the re-checks between stages) only when the account in use changes.
+function Select-BrightData([switch]$Quiet) {
+    $before = $script:bdUsing; $notes = @(); $pick = $null
+    foreach ($a in $script:bdAccounts) {
+        $lines = & cmd.exe /c "`"$py`" brightdata_setup.py --check --no-test $($a.Flag) 2>&1"
+        $ok = ($LASTEXITCODE -eq 0)
+        $notes += @($lines | Where-Object { $_ })
+        if ($ok) { $pick = $a; break }
+    }
+    $script:bdUsing = if ($pick) { $pick.Name } else { $null }
+    if (-not $Quiet -or $script:bdUsing -ne $before) {
+        foreach ($l in $notes) { Log $l }
+        if ($pick) { Log "BRIGHTDATA using $($pick.Name) account" }
+        elseif ($script:bdAccounts) { Log 'BRIGHTDATA UNUSABLE: running without Bright Data (direct requests only, Patuljak and Realitica get nothing)' }
+    }
+    if ($pick) {
+        $env:BRIGHTDATA_API_KEY = $pick.Key; $env:BRIGHTDATA_ZONE = $pick.Zone; $env:BRIGHTDATA_BROWSER_ZONE = $pick.Browser
+        return $true
+    }
+    Remove-Item Env:BRIGHTDATA_API_KEY -ErrorAction SilentlyContinue
+    return $false
 }
-$mode = if ($env:BRIGHTDATA_API_KEY) { 'auto' } else { 'direct' }
-Log "Start (mode=$mode, R2 configured=$hasR2, tesseract=$hasTess, test=$($Test.IsPresent))"
+# Mid-run: the account in use can run out of credits during the day; switch to the other one before the next stage.
+function Recheck-BrightData { if ($script:bdUsing) { [void](Select-BrightData -Quiet) } }
+Remove-Item Env:BRIGHTDATA_API_KEY -ErrorAction SilentlyContinue
+$mode = 'direct'
+Log "Start (R2 configured=$hasR2, tesseract=$hasTess, test=$($Test.IsPresent))"
 # after Start, so the control app files these lines under this run
-foreach ($l in @($bdLines)) { if ($l) { Log $l } }
-if ($bdLines -and -not $bdOk) { Log 'BRIGHTDATA UNUSABLE: running without Bright Data tonight (direct requests only, Realitica skipped)' }
+if (Select-BrightData) { $mode = 'auto' }
+Log "Mode: $mode"
 
 if ($Test) {
     foreach ($src in @('patuljak', 'estitor', 'oglasi', 'realitica')) {
@@ -101,6 +128,8 @@ if ($Test) {
 # empty page). Realitica refuses direct requests, so it only runs when BRIGHTDATA_API_KEY is set.
 # State is shared (and locked), so this is equivalent to a single --sources-less run.
 foreach ($src in @('patuljak', 'estitor', 'oglasi', 'realitica')) {
+    Recheck-BrightData
+    $mode = if ($env:BRIGHTDATA_API_KEY) { 'auto' } else { 'direct' }
     if ($src -eq 'realitica' -and -not $env:BRIGHTDATA_API_KEY) {
         Log 'SKIPPED discover-realitica: needs a working Bright Data key (see BRIGHTDATA line above)'
         continue
@@ -110,6 +139,7 @@ foreach ($src in @('patuljak', 'estitor', 'oglasi', 'realitica')) {
     $secs = if ($src -eq 'realitica') { 1200 } elseif ($src -eq 'estitor') { 700 } else { 400 }
     Stage "discover-$src" "daily_scraper\daily_scraper.py --mode $mode --sources $src --max-pages 10 --max-listings 300 --max-api-requests 100 --max-runtime-seconds $secs"
 }
+Recheck-BrightData
 Stage 'contacts' "daily_scraper\contact_enrichment.py --collect --max-listings 300"
 Stage 'queue-photos' "daily_scraper\photo_queue.py"
 
@@ -137,6 +167,7 @@ if ($hasR2 -and $hasTess) {
     # high so time is the limit; Bright Data image requests stay capped at 100.
     $photoSecs = [math]::Max(600, [int]((Get-Date -Hour 19 -Minute 30 -Second 0) - (Get-Date)).TotalSeconds)
     Log "Photo time budget: $photoSecs s (until 19:30)"
+    Recheck-BrightData
     Stage 'photos' "daily_scraper\process_photos.py --execute --upload --max-properties 400 --max-images 4000 --max-clean-images 4000 --max-runtime-seconds $photoSecs --max-image-api-requests 100"
     Stage 'publish' "daily_scraper\contact_enrichment.py --publish"
 } else {

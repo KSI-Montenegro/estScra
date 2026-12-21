@@ -192,7 +192,13 @@ function Refresh-Connections {
     $bd = 'not checked yet'; $r2 = 'not checked yet'; $bad = $false
     if ($newest) {
         $b = @($newest.Notes | Where-Object { $_ -like 'BRIGHTDATA ERROR*' -or $_ -like 'BRIGHTDATA account*' })
-        if ($b.Count) {
+        # run_daily.ps1 tries the main account, then the fallback: the last 'using'/'UNUSABLE' line says which one ran
+        $u = @($newest.Notes | Where-Object { $_ -like 'BRIGHTDATA using *' -or $_ -like 'BRIGHTDATA UNUSABLE*' })
+        $e = @($b | Where-Object { $_ -like 'BRIGHTDATA ERROR*' })
+        if ($u.Count -and $u[-1] -like 'BRIGHTDATA using fallback*') { $bd = 'OK - using the FALLBACK account (main account not usable)' }
+        elseif ($u.Count -and $u[-1] -like 'BRIGHTDATA using main*') { $bd = 'OK' }
+        elseif ($u.Count -and $e.Count) { $bd = 'NOT USABLE - ' + ($e[0] -replace '^BRIGHTDATA ERROR ', '' -replace ' - usually', ', usually' -replace '\. Top up.*$', ''); $bad = $true }
+        elseif ($b.Count) {
             if ($b[0] -like 'BRIGHTDATA ERROR*') { $bd = 'NOT USABLE - ' + ($b[0] -replace '^BRIGHTDATA ERROR ', '' -replace ' - usually', ', usually' -replace '\. Top up.*$', ''); $bad = $true }
             else { $bd = 'OK' }
         }

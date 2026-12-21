@@ -2,6 +2,9 @@
 
     python brightdata_setup.py --check                 # is the key in .env usable? (exit 0 ok, 2 not usable)
     python brightdata_setup.py --key NEW_KEY           # switch accounts: create missing zones, test, save to .env
+    python brightdata_setup.py                         # same for the key already in .env (e.g. after it got Admin rights)
+    add --fallback to any of these for the fallback account (BRIGHTDATA_FALLBACK_*), which run_daily.ps1 uses
+    when the main account is suspended or out of credits.
 
 The scraper needs two zones in the account:
   BRIGHTDATA_ZONE          a Web Unlocker zone   (plain page requests through api.brightdata.com/request)
@@ -24,6 +27,9 @@ ENV = ROOT / '.env'
 API = 'https://api.brightdata.com'
 DEFAULT_NAMES = {'unblocker': 'graden_unlocker', 'browser_api': 'graden_browser'}
 TEST_URL = 'https://patuljak.me/'
+# .env names of the key and the two zones, for the main and the fallback account
+NAMES = {False: ('BRIGHTDATA_API_KEY', 'BRIGHTDATA_ZONE', 'BRIGHTDATA_BROWSER_ZONE'),
+         True: ('BRIGHTDATA_FALLBACK_API_KEY', 'BRIGHTDATA_FALLBACK_ZONE', 'BRIGHTDATA_FALLBACK_BROWSER_ZONE')}
 
 
 def read_env():
@@ -94,6 +100,11 @@ def find_or_create(api, wanted_type, preferred, zones, create):
     name = DEFAULT_NAMES[wanted_type]
     status, body = api.call('POST', '/zone', body={'zone': {'name': name, 'type': wanted_type},
                                                    'plan': {'type': wanted_type}})
+    if status == 403:
+        # Seen with keys lacking Admin permission, and for Web Unlocker zones on accounts without a payment method
+        say(f'ERROR could not create {wanted_type} zone (HTTP 403): the key needs Admin permission (Bright Data > '
+            'Account settings > Users and API keys), and Web Unlocker zones need a payment method on the account')
+        return None, 'create_failed'
     if status not in (200, 201):
         say(f'ERROR could not create {wanted_type} zone (HTTP {status}): {json.dumps(body)[:300]}')
         return None, 'create_failed'
@@ -108,58 +119,94 @@ def test_unlocker(api, zone):
     return False, f'HTTP {status} {json.dumps(env)[:200]}'
 
 
+def test_browser_connect(api, zone):
+    """Open (and close) a remote browser session without loading a page. Catches networks that block or
+    intercept wss://brd.superproxy.io, e.g. a firewall doing TLS inspection (Dec 21: a Fortinet FortiGate)."""
+    sys.path.insert(0, str(ROOT / 'daily_scraper'))
+    try:
+        from brightdata_browser import BrowserAPI, BrowserFailure
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return True, 'not tested (playwright not installed)'
+    try:
+        headers = BrowserAPI(api.key, zone, set()).auth_headers()
+    except BrowserFailure as exc:
+        return False, str(exc)
+    try:
+        with sync_playwright() as p:
+            p.chromium.connect_over_cdp('wss://brd.superproxy.io:9222', headers=headers, timeout=30_000).close()
+        return True, 'browser session opened'
+    except Exception as exc:  # playwright raises its own Error type; keep only a short reason, never headers
+        text = str(exc)
+        if 'certificate' in text:
+            return False, ('the network intercepts the connection to brd.superproxy.io (TLS certificate not '
+                           'trusted; a firewall doing SSL inspection?). Ask the network admin to exempt brd.superproxy.io')
+        return False, 'could not open a browser session: ' + text.splitlines()[0][:200]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--key', help='new API key to switch to (saved to .env only if it works)')
     ap.add_argument('--check', action='store_true', help='only check the key in .env; change nothing')
     ap.add_argument('--no-create', action='store_true', help='never create zones')
     ap.add_argument('--no-test', action='store_true', help='skip the one paid test request')
+    ap.add_argument('--fallback', action='store_true', help='the fallback account (BRIGHTDATA_FALLBACK_* in .env)')
+    ap.add_argument('--no-connect', action='store_true', help='skip opening a test browser session')
     args = ap.parse_args()
     env = read_env()
-    key = (args.key or env.get('BRIGHTDATA_API_KEY') or '').strip()
+    key_name, zone_name, browser_name = NAMES[args.fallback]
+    tag = ' (fallback)' if args.fallback else ''
+    key = (args.key or env.get(key_name) or '').strip()
     if not key:
-        say('ERROR no API key: set BRIGHTDATA_API_KEY in .env or pass --key')
+        say(f'ERROR{tag} no API key: set {key_name} in .env or pass --key')
         return 2
     api = Api(key)
     status, acct = api.call('GET', '/status')
     if status in (401, 403):
-        say(f'ERROR key rejected (HTTP {status}): wrong or deleted API key')
+        say(f'ERROR{tag} key rejected (HTTP {status}): wrong or deleted API key')
         return 2
     if status != 200 or not isinstance(acct, dict):
-        say(f'ERROR account check failed (HTTP {status})')
+        say(f'ERROR{tag} account check failed (HTTP {status})')
         return 2
     if acct.get('status') != 'active':
-        say(f"ERROR account {acct.get('customer')} is {acct.get('status')} - usually out of credits. "
+        say(f"ERROR{tag} account {acct.get('customer')} is {acct.get('status')} - usually out of credits. "
             'Top up, or switch to another key (Property Scraper app > Change Bright Data key)')
         return 2
     status, zones = api.call('GET', '/zone/get_active_zones')
     zones = zones if status == 200 and isinstance(zones, list) else []
     create = not (args.check or args.no_create)
-    unl, how_u = find_or_create(api, 'unblocker', env.get('BRIGHTDATA_ZONE'), zones, create)
-    brw, how_b = find_or_create(api, 'browser_api', env.get('BRIGHTDATA_BROWSER_ZONE'), zones, create)
-    say(f"account {acct.get('customer')} active; unlocker zone: {unl or 'NONE'} ({how_u}); "
+    unl, how_u = find_or_create(api, 'unblocker', env.get(zone_name), zones, create)
+    brw, how_b = find_or_create(api, 'browser_api', env.get(browser_name), zones, create)
+    say(f"account {acct.get('customer')}{tag} active; unlocker zone: {unl or 'NONE'} ({how_u}); "
         f"browser zone: {brw or 'NONE'} ({how_b})")
     if not unl and not brw:
-        say('ERROR no usable zone' + ('' if create else ' (run with --key to create them)'))
+        say(f'ERROR{tag} no usable zone in account ' + str(acct.get('customer')) +
+            ('' if create else ' (create them: python brightdata_setup.py' + (' --fallback' if args.fallback else '') + ')'))
         return 2
     if not unl:
         # e.g. the account has no payment method, which Web Unlocker zones require. The scraper then sends
         # blocked pages straight to the browser zone (works for every portal, a bit slower per page).
-        say(f'WARNING no Web Unlocker zone; using browser zone {brw} for all blocked pages')
-    if args.check and ((env.get('BRIGHTDATA_ZONE') or 'none') != (unl or 'none')
-                       or (brw and env.get('BRIGHTDATA_BROWSER_ZONE') != brw)):
-        say('ERROR .env zone names do not match this account; run: python brightdata_setup.py --key <key>')
+        say(f'WARNING{tag} no Web Unlocker zone; using browser zone {brw} for all blocked pages')
+    if args.check and ((env.get(zone_name) or 'none') != (unl or 'none')
+                       or (brw and env.get(browser_name) != brw)):
+        say(f'ERROR{tag} .env zone names do not match this account; run: python brightdata_setup.py'
+            + (' --fallback' if args.fallback else ''))
         return 2
     if unl and not args.no_test:
         ok, detail = test_unlocker(api, unl)
-        say(('OK' if ok else 'ERROR') + f' test request through {unl}: {detail}')
+        say(('OK' if ok else 'ERROR') + f'{tag} test request through {unl}: {detail}')
+        if not ok:
+            return 2
+    if brw and not args.no_connect:
+        ok, detail = test_browser_connect(api, brw)
+        say(('OK' if ok else 'ERROR') + f'{tag} browser zone {brw}: {detail}')
         if not ok:
             return 2
     if not args.check:
-        write_env({'BRIGHTDATA_API_KEY': key, 'BRIGHTDATA_ZONE': unl or 'none', 'BRIGHTDATA_BROWSER_ZONE': brw or 'none'})
-        say('saved key and zone names to .env')
+        write_env({key_name: key, zone_name: unl or 'none', browser_name: brw or 'none'})
+        say(f'saved{tag} key and zone names to .env')
     if not brw:
-        say('WARNING no Browser API zone: Realitica will be skipped')
+        say(f'WARNING{tag} no Browser API zone: Realitica will be skipped')
     return 0
 
 
