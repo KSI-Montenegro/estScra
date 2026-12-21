@@ -124,6 +124,18 @@ if ($Test) {
     Finish
 }
 
+# One-off catch-up after days without Bright Data: put the date of the run (yyyy-MM-dd) on the first line of
+# catchup.txt. That run scans up to 30 search pages for Patuljak and Realitica (it still stops once it reaches ads
+# it already has), captures more of their ads and gives phone checks more time; photos get ~1.5 h less.
+# The file is renamed to catchup-<date>.done when the run uses it.
+$catchup = $false
+$catchFile = Join-Path $root 'catchup.txt'
+if ((Test-Path $catchFile) -and ("$(Get-Content $catchFile -TotalCount 1)".Trim() -eq (Get-Date -Format 'yyyy-MM-dd'))) {
+    $catchup = $true
+    Move-Item -Force $catchFile (Join-Path $root ("catchup-{0:yyyy-MM-dd}.done" -f (Get-Date)))
+    Log 'CATCHUP run: Patuljak and Realitica up to 30 search pages, 400 ads, 450 Bright Data requests each; phone checks 30 min'
+}
+
 # One discovery run per portal so a blocked portal can't abort the others (upstream crashes on an
 # empty page). Realitica refuses direct requests, so it only runs when BRIGHTDATA_API_KEY is set.
 # State is shared (and locked), so this is equivalent to a single --sources-less run.
@@ -137,10 +149,13 @@ foreach ($src in @('patuljak', 'estitor', 'oglasi', 'realitica')) {
     # Realitica sits behind an AWS WAF challenge, so every page goes through the Bright Data browser (~15 s/page)
     # Estitor is paced at 1.5 s/request (it rate-limits at 0.7 s), so its 300 ads need ~10 minutes.
     $secs = if ($src -eq 'realitica') { 1200 } elseif ($src -eq 'estitor') { 700 } else { 400 }
-    Stage "discover-$src" "daily_scraper\daily_scraper.py --mode $mode --sources $src --max-pages 10 --max-listings 300 --max-api-requests 100 --max-runtime-seconds $secs"
+    $pages = 10; $ads = 300; $bdReqs = 100
+    if ($catchup -and $src -in @('patuljak', 'realitica')) { $pages = 30; $ads = 400; $bdReqs = 450; $secs = 2700 }
+    Stage "discover-$src" "daily_scraper\daily_scraper.py --mode $mode --sources $src --max-pages $pages --max-listings $ads --max-api-requests $bdReqs --max-runtime-seconds $secs"
 }
 Recheck-BrightData
-Stage 'contacts' "daily_scraper\contact_enrichment.py --collect --max-listings 300"
+$contactArgs = if ($catchup) { '--max-listings 900 --max-api-requests 150 --max-runtime-seconds 1800' } else { '--max-listings 300' }
+Stage 'contacts' "daily_scraper\contact_enrichment.py --collect $contactArgs"
 Stage 'queue-photos' "daily_scraper\photo_queue.py"
 
 if ($hasR2) {

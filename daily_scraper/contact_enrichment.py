@@ -21,6 +21,7 @@ PLATFORM_PHONE = '+38269257004'
 REVEAL_URL = 'https://api-v2.estitor.com/api/v1/calls/reveals'
 OWNER = 'graden-listing-contacts'
 PREFIX = 'graden-imports/listings'
+PATULJAK_DROPS_SKIP = 3
 TERMINAL = {'found', 'multiple_numbers', 'login_required', 'no_public_number', 'unavailable'}
 
 
@@ -258,6 +259,10 @@ def collect(state, state_path, fetcher, reveal, cache, max_listings=300, max_rev
     cache.mkdir(parents=True, exist_ok=True)
     api_cap = fetcher.max_api
     rows = sorted(state['records'].items(), key=lambda kv: kv[1].get('first_seen_at', ''), reverse=True)
+    # Patuljak drops logged-in requests from this PC (since Dec 9): each one waits up to 30 s, so a run of them used
+    # the whole phone-check time and Oglasi ads went unchecked. After a few dropped connections in a row, the rest
+    # of tonight's Patuljak ads are left for the next run (their state is unchanged).
+    patuljak_drops = 0
     for key, row in rows:
         previous = state['results'].get(key, {})
         if previous.get('status') in TERMINAL and not (cookie and previous.get('status') == 'login_required'):
@@ -269,6 +274,10 @@ def collect(state, state_path, fetcher, reveal, cache, max_listings=300, max_rev
         if previous.get('retry_after', 0) > time.time() and not legacy_auth_error:
             continue
         candidates = page_contacts(html.fromstring('<html/>'), row)
+        if (patuljak_drops >= PATULJAK_DROPS_SKIP and cookie and row['source'] == 'patuljak' and not candidates
+                and not (Path(cache) / (key + '.authenticated.html')).exists()):
+            counts['patuljak_skipped_connection_dropped'] += 1
+            continue
         if row['source'] == 'estitor' and not candidates and (
                 gate.get('resume_not_before', 0) > time.time() or counts['reveal_requests'] >= max_reveals):
             status = 'quota_deferred' if gate.get('resume_not_before', 0) > time.time() else 'pending'
@@ -371,6 +380,11 @@ def collect(state, state_path, fetcher, reveal, cache, max_listings=300, max_rev
                 code = str(exc) if isinstance(exc, FetchFailure) else 'contact_' + type(exc).__name__
                 result = {'status': 'unavailable' if code in UNAVAILABLE_CODES else 'retry',
                           'candidates': [], 'checked_at': now(), 'error_code': code, 'retry_after': time.time() + 3600}
+                if row['source'] == 'patuljak' and cookie and isinstance(exc, (URLError, OSError)):
+                    patuljak_drops += 1
+                    counts['patuljak_connection_dropped'] += 1
+        if row['source'] == 'patuljak' and result.get('status') != 'retry':
+            patuljak_drops = 0
         state['results'][key] = result
         state['records'][key] = apply_result(row, result)
         save(state_path, state)

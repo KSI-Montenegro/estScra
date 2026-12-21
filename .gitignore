@@ -14,3 +14,6 @@
 # Local run logs (include CRM-derived ad lists) and Python caches anywhere
 /logs/
 __pycache__/
+# one-off catch-up switch for run_daily.ps1 (local only)
+/catchup.txt
+/catchup-*.done

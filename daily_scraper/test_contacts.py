@@ -209,6 +209,25 @@ class ContactTests(unittest.TestCase):
                 self.worker(state,Path(directory),cookie='session=test')
             opener.assert_not_called()
 
+    def test_dropped_patuljak_connections_do_not_use_up_the_run(self):
+        # Dec 9-21: every logged-in Patuljak request was dropped (~30 s each), so other ads went unchecked.
+        from http.client import RemoteDisconnected
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [record('patuljak', ident=str(900 + i)) for i in range(6)]
+            for i, r in enumerate(rows):
+                r['first_seen_at'] = '2026-12-21T10:%02d:00+00:00' % (59 - i)
+            other = record('realitica', ident='77', description='Pozovi 069123456')
+            other['first_seen_at'] = '2026-12-01T00:00:00+00:00'
+            state = self.state(*rows, other)
+            opener = MagicMock()
+            opener.open.side_effect = RemoteDisconnected('Remote end closed connection without response')
+            with patch.object(c, 'build_opener', return_value=opener):
+                self.worker(state, Path(directory), cookie='session=test')
+            self.assertEqual(opener.open.call_count, c.PATULJAK_DROPS_SKIP)
+            self.assertEqual(state['records']['realitica_77']['phone_e164'], '+38269123456')
+            skipped = [r['property_key'] for r in rows[c.PATULJAK_DROPS_SKIP:]]
+            self.assertTrue(all(k not in state['results'] for k in skipped))
+
     def test_quota_deferred_ads_do_not_starve_an_accessible_source(self):
         with tempfile.TemporaryDirectory() as directory:
             state = self.state(record(ident='123'), record(ident='124'),
