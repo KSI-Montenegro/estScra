@@ -17,7 +17,14 @@ from PIL import Image
 from pipeline import optimize, sha
 from remove_local import focused_brand_ocr, repair_rgb
 
-VERSION = 'portal-centers-v4-shadow-margin'
+VERSION = 'portal-centers-v5-rotated-small'
+# Smallest photo side the stamp is searched on: the smallest photo the feed publishes (photo_quality.MIN_SHORT).
+# v4 required 600 px, so 640x480 and 720x505 Oglasi photos with a clearly matched stamp were never cleaned.
+MIN_SIDE = 320
+# Oglasi stamps phone photos before turning them upright, so in many portrait photos the stamp lies sideways
+# (Dec 2026: about 1 in 5 held Oglasi photos). The search runs on the photo turned by 0, 90, 270 and 180 degrees
+# (np.rot90 k = 0, 1, 3, 2); a fit records its k, and its x/y/scale are in that turned frame.
+ROTATIONS = (0, 1, 3, 2)
 ASSETS = Path(__file__).resolve().parent / 'reference_assets'
 WORD_BOXES = {'autodiler': (138, 40, 420, 86), 'oglasi': (103, 35, 424, 103)}
 
@@ -141,11 +148,28 @@ def mask_for_fit(shape, fit):
     return mask
 
 
+def turned(image, k):
+    return np.ascontiguousarray(np.rot90(image, k)) if k else image
+
+
+def locate_turned(gray, brand, broad=False):
+    """The best fit over the turns in ROTATIONS: an eligible one first, then the highest score."""
+    best = None
+    for k in ROTATIONS:
+        fit = locate(turned(gray, k), brand, broad)
+        if fit is None:
+            continue
+        fit['rotation'] = k
+        if best is None or (fit['eligible'], fit['score']) > (best['eligible'], best['score']):
+            best = fit
+    return best
+
+
 def build_mask(rgb, source, include_other=False):
-    if source not in WORD_BOXES or min(rgb.shape[:2]) < 600:
+    if source not in WORD_BOXES or min(rgb.shape[:2]) < MIN_SIDE:
         return None, {'eligible': False, 'reason': 'unsupported_image_geometry', 'version': VERSION}
     gray = whiten(rgb)
-    fits = {brand: locate(gray, brand, broad=brand != source) for brand in (WORD_BOXES if include_other else (source,))}
+    fits = {brand: locate_turned(gray, brand, broad=brand != source) for brand in (WORD_BOXES if include_other else (source,))}
     own = fits[source]
     meta = {'eligible': False, 'version': VERSION, 'detections': fits,
             'reference_config_sha256': sha((ASSETS / 'portal_centers.json').read_bytes())}
@@ -159,7 +183,8 @@ def build_mask(rgb, source, include_other=False):
     mask = np.zeros(rgb.shape[:2], np.uint8)
     try:
         for fit in selected:
-            mask |= mask_for_fit(rgb.shape, fit)
+            k = fit.get('rotation', 0)
+            mask |= turned(mask_for_fit(turned(mask, k).shape, fit), -k)
     except ValueError:
         return None, {**meta, 'reason': 'stamp_outside_image'}
     fraction = float(np.count_nonzero(mask) / mask.size)
@@ -173,12 +198,17 @@ def build_mask(rgb, source, include_other=False):
 
 
 def residual_scores(rgb, stamps, source_dimensions=None):
-    gray = whiten(rgb)
-    height, width = rgb.shape[:2]
-    source_width, source_height = source_dimensions or (width, height)
-    sx, sy = width / source_width, height / source_height
+    whitened = whiten(rgb)
     result = []
     for fit in stamps:
+        # A fit's coordinates are in the photo turned by its rotation (0 for fits before v5).
+        k = fit.get('rotation', 0)
+        gray = turned(whitened, k)
+        height, width = gray.shape[:2]
+        source_width, source_height = source_dimensions or (rgb.shape[1], rgb.shape[0])
+        if k % 2:
+            source_width, source_height = source_height, source_width
+        sx, sy = width / source_width, height / source_height
         template, (a, b, c, d) = word_template(fit['brand'], fit['scale'])
         x, y = fit['x'], fit['y']
         left, top, right, bottom = round((x+a)*sx), round((y+b)*sy), round((x+c)*sx), round((y+d)*sy)

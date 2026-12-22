@@ -1,0 +1,9 @@
+{
+  "name": "realesr-general-x4v3",
+  "file": "models/realesrgan/realesr-general-x4v3.pth",
+  "sha256": "8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292",
+  "bytes": 4885111,
+  "source_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth",
+  "license": "BSD-3-Clause (Real-ESRGAN, xinntao)",
+  "install": "Download source_url into property_photo_pipeline/models/realesrgan/ (git-ignored). The pipeline checks sha256 and skips upscaling when the file is missing."
+}

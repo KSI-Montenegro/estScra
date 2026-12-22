@@ -81,9 +81,54 @@ class PortalTests(unittest.TestCase):
         self.assertFalse(portal.build_mask(scene(900, 1600), 'oglasi')[1]['eligible'])
 
     def test_small_unvalidated_geometry_held(self):
-        mask, meta = portal.build_mask(scene(400, 500), 'oglasi')
+        # Below the smallest photo the feed publishes, nothing is searched.
+        mask, meta = portal.build_mask(scene(300, 500), 'oglasi')
         self.assertIsNone(mask)
         self.assertEqual(meta['reason'], 'unsupported_image_geometry')
+        # A small photo without a stamp is searched and still held.
+        mask, meta = portal.build_mask(scene(400, 500), 'oglasi')
+        self.assertIsNone(mask)
+        self.assertEqual(meta['reason'], 'uncertain_primary_portal_stamp')
+
+    def test_small_stamped_photo_found(self):
+        for width, height in ((640, 480), (720, 505)):
+            with self.subTest(size=(width, height)):
+                rgb = stamp(scene(width, height), 'oglasi')
+                mask, meta = portal.build_mask(rgb, 'oglasi')
+                self.assertTrue(meta['eligible'], meta)
+                self.assertEqual(meta['stamps'][0]['rotation'], 0)
+
+    def test_sideways_stamp_found_and_mask_in_photo_coordinates(self):
+        # Oglasi stamped the photo before it was turned upright: the stamp lies sideways in the delivered photo.
+        upright = scene(1600, 1200)
+        stamped = stamp(upright, 'oglasi')
+        plain_mask, plain_meta = portal.build_mask(stamped, 'oglasi')
+        for k in (1, 3):
+            with self.subTest(turn=k):
+                rgb = np.ascontiguousarray(np.rot90(stamped, -k))
+                mask, meta = portal.build_mask(rgb, 'oglasi')
+                self.assertTrue(meta['eligible'], meta)
+                self.assertEqual(meta['stamps'][0]['rotation'], k)
+                self.assertEqual(mask.shape, rgb.shape[:2])
+                # Same pixels as the upright photo's mask, turned the same way.
+                np.testing.assert_array_equal(mask, np.rot90(plain_mask, -k))
+                a, b, c, d = meta['overlay_box_original_pixels']
+                ys, xs = np.nonzero(mask)
+                self.assertEqual([a, b, c, d], [xs.min(), ys.min(), xs.max() + 1, ys.max() + 1])
+                # Residual check reads the turned frame: the stamp is still there before repair, gone after.
+                before = portal.residual_scores(rgb, meta['stamps'])[0]
+                self.assertFalse(before['passed'])
+                result, _ = repair_rgb(rgb, mask, lambda pixels, binary: np.zeros_like(pixels))
+                np.testing.assert_array_equal(result[mask == 0], rgb[mask == 0])
+                self.assertTrue(portal.residual_scores(result, meta['stamps'])[0]['passed'])
+        self.assertTrue(plain_meta['eligible'])
+        self.assertEqual(plain_meta['stamps'][0]['rotation'], 0)
+
+    def test_unstamped_portrait_still_held_in_every_turn(self):
+        for k in (0, 1, 2, 3):
+            with self.subTest(turn=k):
+                rgb = np.ascontiguousarray(np.rot90(scene(1200, 1600), k))
+                self.assertFalse(portal.build_mask(rgb, 'oglasi')[1]['eligible'])
 
     def test_double_stamp_uses_union_mask_and_preserves_every_outside_pixel(self):
         rgb = stamp(stamp(scene(), 'autodiler'), 'oglasi')

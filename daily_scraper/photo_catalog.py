@@ -93,9 +93,10 @@ def repair_proof_matches(row):
         return row.get('repair_qc') == 'mascot_and_ocr_only_pass_text_shape_unvalidated'
     if reviewed_repair_matches(row):
         return True
-    # v4 sizes the Oglasi stamp from the photo and masks its shadow; every proof requirement below is unchanged.
-    # v3 (never published) left a visible ghost of the word and is not accepted.
-    if row.get('repair_policy_id') not in ('portal-centers-v2-byte-optimized', 'portal-centers-v4-shadow-margin'):
+    # v4 sizes the Oglasi stamp from the photo and masks its shadow; v5 also finds sideways stamps and photos down to
+    # 320 px. Every proof requirement below is unchanged. v3 (never published) left a visible ghost and is not accepted.
+    if row.get('repair_policy_id') not in ('portal-centers-v2-byte-optimized', 'portal-centers-v4-shadow-margin',
+                                           'portal-centers-v5-rotated-small'):
         return False
     proof=row.get('repair_qc')
     if not isinstance(proof,dict) or '/properties/oglasi/' not in row.get('cleaned_url',''):
@@ -299,7 +300,8 @@ class R2Store:
 
     def verify_image(self, row):
         for url_field, hash_field, bytes_field in [('source_copy_url', 'optimized_sha256', 'bytes'),
-                                                  ('cleaned_url', 'repair_output_sha256', 'repair_output_bytes')]:
+                                                  ('cleaned_url', 'repair_output_sha256', 'repair_output_bytes'),
+                                                  ('upscaled_url', 'upscaled_sha256', 'upscaled_bytes')]:
             url = row.get(url_field)
             if not url:
                 continue
@@ -319,6 +321,9 @@ class R2Store:
             for row in prop.get('images', []):
                 if not row.get('reused_existing'):
                     self.verify_image(row)
+                elif row.get('upscaled_url'):
+                    # Upscaled copies are added to photos that were released before; check the new file too.
+                    self.verify_image({k: row.get(k) for k in ('upscaled_url', 'upscaled_sha256', 'upscaled_bytes')})
         for attempt in range(3):
             current, etag = self.snapshot()
             import owner_removed

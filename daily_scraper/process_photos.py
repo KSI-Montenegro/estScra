@@ -33,9 +33,10 @@ from remove_local import process_row, TorchInpainter
 from photo_catalog import R2Store, is_cleaned, csv_bytes, sha, reviewed_repair_matches, repair_proof_matches
 from photo_queue import prepare, enqueue, ordered_pending, lead_tier
 import photo_quality
+import upscale as photo_upscale
 from brightdata_browser import BrowserAPI, BrowserFailure
 from url_utils import transport_url
-from watermark_policy import POLICY,analysis_record,checked,decorate,listing_summary,agency_hits,INCIDENT_PROPERTIES
+from watermark_policy import POLICY,analysis_record,checked,decorate,listing_summary,agency_hits,INCIDENT_PROPERTIES,ready
 
 from portal_watermarks import VERSION as PORTAL_VERSION
 
@@ -401,6 +402,7 @@ class PhotoWorker:
         self.counts, self.updates = Counter(), {}
         self.deadline = time.monotonic() + max_runtime
         self.catalog, _ = store.snapshot() if store else ({'properties': {}}, None)
+        self.upscaler = None  # loaded on first use; False when the model is not installed
 
     def time_exhausted(self):
         if time.monotonic() >= self.deadline:
@@ -526,21 +528,26 @@ class PhotoWorker:
             return self.detector.analyze(data, source='oglasi')
         return self.detector.analyze(data)
 
+    def file_bytes(self, url, digest):
+        """A released file's bytes: the local copy, or the bucket's public copy. None unless the bytes match digest."""
+        local = self.output / 'ready' / urlsplit(url).path.lstrip('/')
+        data = local.read_bytes() if local.exists() else b''
+        if sha(data) != digest:
+            if not safe_url(url, getattr(self.downloader, 'hosts', set())):
+                return None
+            with self.downloader.opener.open(Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=30) as response:
+                data = response.read(20_000_000)
+        return data if sha(data) == digest else None
+
     def measure(self, row):
         """Record photo_quality for the row's released file when it is missing or belongs to an older file.
         Reads the local copy, or the bucket's public copy; a file whose bytes do not match is left unmeasured."""
-        url, digest = row.get('active_url'), photo_quality.released_sha(row)
+        url, digest = photo_quality.released_url(row), photo_quality.released_sha(row)
         if not url or not digest or photo_quality.measured(row):
             return False
         try:
-            local = self.output / 'ready' / urlsplit(url).path.lstrip('/')
-            data = local.read_bytes() if local.exists() else b''
-            if sha(data) != digest:
-                if not safe_url(url, getattr(self.downloader, 'hosts', set())):
-                    return False
-                with self.downloader.opener.open(Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=30) as response:
-                    data = response.read(20_000_000)
-            if sha(data) != digest:
+            data = self.file_bytes(url, digest)
+            if data is None:
                 return False
             row['photo_quality'] = photo_quality.analyze(data, digest)
         except Exception:
@@ -549,9 +556,57 @@ class PhotoWorker:
         self.counts['quality_measured'] += 1
         return True
 
+    def upscale(self, key, row):
+        """Release an upscaled copy of a photo held only for its size (see upscale.py). Returns True when made.
+
+        Only a file that passed the watermark checks and every other quality check is upscaled; the copy is tied to
+        that file's sha256, so photo_quality ignores it once the photo is re-cleaned or its source changes."""
+        if (not self.execute or not self.store or photo_quality.upscaled(row) or not ready(row)
+                or not photo_quality.measured(row) or photo_quality.issues(row) != ['below_minimum_size']):
+            return False
+        q = photo_quality.measured(row)
+        if photo_upscale.target_size(q['width'], q['height'], photo_quality.MIN_LONG, photo_quality.MIN_SHORT) is None:
+            self.counts['too_small_to_upscale'] += 1
+            return False
+        if self.upscaler is None:
+            self.upscaler = photo_upscale.default_upscaler() or False
+            if not self.upscaler:
+                self.counts['upscaler_not_installed'] = 1
+        if not self.upscaler or self.time_exhausted():
+            return False
+        base = photo_quality.base_sha(row)
+        try:
+            data = self.file_bytes(row['active_url'], base)
+            if data is None:
+                return False
+            png, record = self.upscaler.upscale(data, photo_quality.MIN_LONG, photo_quality.MIN_SHORT)
+            if png is None:
+                return False
+            encoded, size, _, quality = optimize(png, 300000, 400000, 75)
+            if max(size) < photo_quality.MIN_LONG or min(size) < photo_quality.MIN_SHORT:
+                self.counts['upscale_too_large_to_encode'] += 1
+                return False
+            digest = sha(encoded)
+            source, ident = key.split('_', 1)
+            object_key = f'properties/{source}/{ident}/upscaled/{int(row["image_number"]):03d}-{digest}.webp'
+            atomic_write(self.output / 'ready' / object_key, encoded)
+            url = self.store.put(object_key, encoded, 'image/webp',
+                                 {'source-sha256': row.get('source_sha256', ''), 'upscaled-from-sha256': base})
+        except Exception as exc:
+            if str(exc) == 'bucket_budget_exceeded':
+                raise PhotoFailure('bucket_budget_exceeded') from None
+            self.counts['upscale_errors'] += 1
+            return False
+        row.update(upscaled_url=url, upscaled_sha256=digest, upscaled_bytes=len(encoded), upscaled_dimensions=list(size),
+                   upscaled_from_sha256=base, upscale={**record, 'quality': quality})
+        self.counts['upscaled'] += 1
+        self.measure(row)
+        return True
+
     def publishable_row(self, row):
         """The offline part of R2Store.verify_image, so one old row cannot fail the whole catalog publish."""
-        for url_field, hash_field in (('source_copy_url', 'optimized_sha256'), ('cleaned_url', 'repair_output_sha256')):
+        for url_field, hash_field in (('source_copy_url', 'optimized_sha256'), ('cleaned_url', 'repair_output_sha256'),
+                                      ('upscaled_url', 'upscaled_sha256')):
             url, digest = row.get(url_field), row.get(hash_field)
             if url and (not url.startswith(self.store.public + '/properties/') or not digest
                         or digest not in url.rsplit('/', 1)[-1]):
@@ -580,7 +635,7 @@ class PhotoWorker:
                 continue
             if self.time_exhausted():
                 break
-            changed = [self.measure(r) for r in prop['images'].values()]
+            changed = [self.measure(r) | self.upscale(key, r) for r in prop['images'].values()]
             if any(changed) and self.store and all(self.publishable_row(r) for r in prop['images'].values()
                                                    if r.get('source_copy_url') and not r.get('reused_existing')):
                 self.add_update(key, prop, prop['phase'])
@@ -730,6 +785,7 @@ class PhotoWorker:
                             row['pipeline_status']='deferred_cleanup'
                 self.measure(row)
                 decorate(row)
+                self.upscale(key, row)
                 if not self.store:
                     row.update(ready_for_listing=False, pipeline_status='upload_pending', error_code='upload_not_requested')
                 prop['images'][number] = row
@@ -754,6 +810,7 @@ class PhotoWorker:
         images = prop['images']
         for row in images.values():
             self.measure(row)
+            self.upscale(key, row)
         pending = any(str(i['image_number']) not in images or images[str(i['image_number'])].get('pipeline_status') in ('retry', 'deferred_cleanup') for i in prop['input_images'])
         held = any(not r.get('ready_for_listing') for r in images.values())
         prop['phase'] = 'pending' if pending or not self.store else 'needs_review' if held else 'complete'

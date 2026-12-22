@@ -137,10 +137,15 @@ def attach_photos(record,prop):
     originals=row.get('source_image_urls',row.get('image_urls',[]))
     expected=max(len(originals),len(photos)+len(prop.get('unavailable',[])))
     state=listing_summary(photos,expected,row.get('property_key'))
-    urls=[r['active_url'] for r in photos if publishable(r) and r.get('active_url')]
+    urls=[photo_quality.released_url(r) for r in photos if publishable(r) and photo_quality.released_url(r)]
     for r in photos:
         # Consumers read this per photo; in the feed it means the photo is released.
         r['ready_for_listing']=r['publishable']
+        r['upscaled']=photo_quality.upscaled(r)
+        if r['upscaled']:
+            # The feed's photo URL is the released file; the checked file it was made from stays listed.
+            r['upscaled_from_url']=r.get('active_url')
+            r['active_url']=r['upscaled_url']
     row.update(source_image_urls=originals,image_urls=urls,image_count=len(urls),photos=photos,
                ready_image_count=len(urls),held_image_count=max(0,expected-len(urls)),
                photo_queue_status=prop.get('photo_pipeline_status','pending'),

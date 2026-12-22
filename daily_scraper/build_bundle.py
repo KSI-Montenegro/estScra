@@ -53,7 +53,8 @@ FILES = {
     ROOT / 'property_images/all_image_urls.csv': 'property_images/all_image_urls.csv',
 }
 for name in ('pipeline.py', 'remove_local.py', 'watermark_mask.py', 'match_known_logo.py',
-             'install_local_lama.py', 'lama_model.json', 'r2_config.json', 'portal_watermarks.py'):
+             'install_local_lama.py', 'lama_model.json', 'r2_config.json', 'portal_watermarks.py',
+             'upscale.py', 'upscale_model.json'):
     FILES[ROOT / 'property_photo_pipeline' / name] = 'property_photo_pipeline/' + name
 for name in ('ocr_scan.py', 'detect_watermarks.py'):
     FILES[ROOT / 'watermark_detection' / name] = 'watermark_detection/' + name

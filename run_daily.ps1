@@ -179,11 +179,11 @@ if ($hasR2 -and $hasTess) {
     Stage 'prune-snapshots' "prune_snapshots.py --apply"
     # The run starts 11:00 and must be done by 20:00: photos get all the time left until 19:30 (they overrun
     # their limit by ~5 min, publish takes ~10 min), at least 10 minutes on a late start. The count caps are
-    # high so time is the limit; Bright Data image requests stay capped at 100.
+    # high so time is the limit (400 listings ran out at 18:44 on Dec 16); Bright Data image requests stay capped at 100.
     $photoSecs = [math]::Max(600, [int]((Get-Date -Hour 19 -Minute 30 -Second 0) - (Get-Date)).TotalSeconds)
     Log "Photo time budget: $photoSecs s (until 19:30)"
     Recheck-BrightData
-    Stage 'photos' "daily_scraper\process_photos.py --execute --upload --max-properties 400 --max-images 4000 --max-clean-images 4000 --max-runtime-seconds $photoSecs --max-image-api-requests 100"
+    Stage 'photos' "daily_scraper\process_photos.py --execute --upload --max-properties 5000 --max-images 50000 --max-clean-images 10000 --max-runtime-seconds $photoSecs --max-image-api-requests 100"
     Stage 'publish' "daily_scraper\contact_enrichment.py --publish"
 } else {
     Log "SKIPPED photos + publish: needs R2_* values in .env and Tesseract installed (R2 ok=$hasR2, tesseract ok=$hasTess)"

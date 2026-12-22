@@ -24,11 +24,27 @@ BAR_SHARE = .25
 NEAR_DUPLICATE_BITS = 6
 
 
-def released_sha(row):
-    """The sha256 of the file the feed releases for this row."""
+def base_sha(row):
+    """The sha256 of the checked file: the cleaned edit when one is selected, otherwise the source copy."""
     if row.get('selected_version') == 'cleaned' and row.get('cleaned_url'):
         return row.get('repair_output_sha256')
     return row.get('optimized_sha256')
+
+
+def upscaled(row):
+    """An upscaled copy exists and was made from the row's current checked file (see upscale.py)."""
+    return bool(row.get('upscaled_url') and row.get('upscaled_sha256') and base_sha(row)
+                and row.get('upscaled_from_sha256') == base_sha(row))
+
+
+def released_sha(row):
+    """The sha256 of the file the feed releases for this row."""
+    return row['upscaled_sha256'] if upscaled(row) else base_sha(row)
+
+
+def released_url(row):
+    """The URL the feed releases for this row."""
+    return row['upscaled_url'] if upscaled(row) else row.get('active_url')
 
 
 def dhash(gray):
@@ -79,7 +95,8 @@ def measured(row):
 def issues(row):
     """Reasons the released file is unusable, from its measurement or, before that, its recorded size."""
     q = measured(row)
-    size = (q.get('width'), q.get('height')) if q else tuple(row.get('dimensions') or ())
+    size = (q.get('width'), q.get('height')) if q else tuple(
+        (row.get('upscaled_dimensions') if upscaled(row) else row.get('dimensions')) or ())
     found = []
     if len(size) == 2 and all(size):
         long_side, short_side = max(size), min(size)
